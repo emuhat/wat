@@ -87,9 +87,9 @@ fn extract_props(tbl: &LuaTable) -> HashMap<String, PropType> {
                 continue;
             }
 
-            // Skip child tables that are gizmo nodes
+            // Skip child tables that are gizmo nodes (have a _type string key)
             if let LuaValue::Table(ref child_tbl) = value {
-                if child_tbl.get::<LuaValue>("_type").ok().is_some() {
+                if child_tbl.get::<String>("_type").is_ok() {
                     continue;
                 }
             }
