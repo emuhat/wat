@@ -1,0 +1,405 @@
+use crate::base::PropType;
+use crate::base::Resources;
+use crate::color::WatColor;
+use crate::helpers::svg::LoadedSvg;
+use crate::helpers::transition::Transition;
+use crate::node::WatNode;
+use crate::parse_helpers;
+use crate::parse_helpers::get_string_prop;
+use skia_safe::color_filters;
+use skia_safe::BlendMode;
+use skia_safe::Contains;
+use skia_safe::{Color, MaskFilter, Paint, Point, RRect, Rect};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+const PRESSED_ANIMATION_DURATION: f32 = 0.25;
+
+enum ButtonShape {
+    RoundedRect,
+    Circle,
+}
+
+pub struct ButtonGizmo {
+    pub text: Option<String>,
+    pub text_color: WatColor,
+    pub font_index: Option<usize>,
+    pub pressed: bool,
+    pub active: bool,
+    pub shadow: bool,
+    pub active_color: Option<WatColor>,
+    pub navline_color: Option<WatColor>,
+    pub navline: bool,
+    tint_color: WatColor,
+    shape: ButtonShape,
+    on_pressed: Option<Box<dyn FnMut()>>,
+    svg: Option<LoadedSvg>,
+    transition: Option<Transition>,
+    shadow_offset_x: f32,
+    shadow_offset_y: f32,
+    shadow_blur_radius: f32,
+    shadow_color: WatColor,
+    pressed_color: WatColor,
+}
+
+impl ButtonGizmo {
+    pub fn from_parsed_with_rect(
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+        opt_rect: Option<skia_safe::Rect>,
+    ) -> Rc<RefCell<ButtonGizmo>> {
+        let mut svg: Option<LoadedSvg> = None;
+        if let Some(rect) = opt_rect {
+            if let Some(svgfile) = get_string_prop(props, "icon") {
+                let target_width = rect.width() as u32;
+                let target_height = rect.height() as u32;
+                let icon1 = LoadedSvg::from_file(&svgfile, target_width, target_height, 0.6);
+                if let Ok(icon) = icon1 {
+                    // println!("HTEFDF SVG");
+                    svg = Some(icon);
+                }
+            }
+        }
+
+        let shape = match get_string_prop(props, "shape").as_deref() {
+            Some("circle") => ButtonShape::Circle,
+            _ => ButtonShape::RoundedRect,
+        };
+
+        Rc::new(RefCell::new(ButtonGizmo {
+            text: get_string_prop(props, "text"),
+            text_color: parse_helpers::get_color_prop(props, "text_color", &resources)
+                .unwrap_or(WatColor::from(Color::BLACK)),
+            font_index: resources.index_from_font_key(get_string_prop(props, "font")),
+            navline: parse_helpers::get_bool_prop(props, "navline").unwrap_or(false),
+            active_color: parse_helpers::get_color_prop(props, "active_color", &resources),
+            navline_color: parse_helpers::get_color_prop(props, "navline_color", &resources),
+            tint_color: parse_helpers::get_color_prop(props, "tint_color", &resources)
+                .unwrap_or(WatColor::from(Color::WHITE)),
+            shadow_color: parse_helpers::get_color_prop(props, "shadow_color", &resources)
+                .unwrap_or(WatColor::from(Color::from_argb(128, 0, 0, 0))),
+            pressed: false,
+            active: parse_helpers::get_bool_prop(props, "active").unwrap_or(false),
+            shadow_offset_x: parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0),
+            shadow_offset_y: parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0),
+            shadow_blur_radius: parse_helpers::get_f32_prop(props, "shadow_blur_radius")
+                .unwrap_or(4.0),
+            shadow: parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false),
+            pressed_color: parse_helpers::get_color_prop(props, "pressed_color", &resources)
+                .unwrap_or(WatColor::from_name("action_pressed".to_string(), resources)),
+            shape: shape,
+            on_pressed: None,
+            transition: None,
+            svg: svg,
+        }))
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) -> Rc<RefCell<ButtonGizmo>> {
+        Self::from_parsed_with_rect(&props, &resources, parse_helpers::get_rect_prop(props))
+    }
+
+    fn draw_circle(
+        &self,
+        rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        let center = Point::new(
+            rect.left() + rect.width() * 0.5,
+            rect.top() + rect.height() * 0.5,
+        );
+
+        let radius = rect.width().min(rect.height()) * 0.5;
+
+        // Draw drop shadow
+        if self.shadow {
+            // --- Shadow ---
+            let mut shadow_paint = Paint::default();
+            shadow_paint.set_color(self.shadow_color.resolve(&resources));
+            shadow_paint.set_anti_alias(true);
+
+            // Apply a blur mask to simulate a soft shadow
+            let blur =
+                MaskFilter::blur(skia_safe::BlurStyle::Normal, self.shadow_blur_radius, None);
+            shadow_paint.set_mask_filter(blur);
+
+            // Offset the shadow a bit (e.g. 4px down, 4px right)
+            let shadow_offset = Point::new(
+                center.x + self.shadow_offset_x,
+                center.y + self.shadow_offset_y,
+            );
+            canvas.draw_circle(shadow_offset, radius, &shadow_paint);
+        }
+
+        // Draw the actual rounded rectangle
+        let unpressed_color = if let Some(active_color) = &self.active_color {
+            active_color.resolve(&resources)
+        } else {
+            Color::from_argb(0, 0, 0, 0)
+        };
+
+        let final_pressed_color = self.pressed_color.resolve(&resources);
+
+        let mut rect_paint = Paint::default();
+        if let Some(transition) = &self.transition {
+            // First draw the unpressed
+            rect_paint.set_anti_alias(true);
+            rect_paint.set_color(unpressed_color);
+            canvas.draw_circle(center, radius, &rect_paint);
+
+            // Then the alpha-blended pressed on top of it
+            let pc = final_pressed_color;
+            let color = Color::from_argb(transition.alpha(), pc.r(), pc.g(), pc.b());
+            rect_paint.set_color(color);
+            canvas.draw_circle(center, radius, &rect_paint);
+        } else {
+            rect_paint.set_color(if self.pressed {
+                final_pressed_color
+            } else {
+                unpressed_color
+            });
+            canvas.draw_circle(center, radius, &rect_paint);
+        }
+    }
+
+    fn draw_rounded_rect(
+        &self,
+        rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        // Define the rect
+        // let rect = Rect::from_xywh(100.0, 100.0, 200.0, 100.0);
+        let rrect = RRect::new_rect_xy(rect, 20.0, 20.0); // rounded corners (rx, ry)
+
+        // Draw drop shadow
+        if self.shadow {
+            let mut shadow_paint = Paint::default();
+            shadow_paint.set_color(Color::from_argb(128, 0, 0, 0)); // semi-transparent black
+            shadow_paint.set_anti_alias(true);
+            shadow_paint.set_mask_filter(MaskFilter::blur(
+                skia_safe::BlurStyle::Normal,
+                10.0,
+                None,
+            ));
+
+            // Offset the shadow slightly (e.g., 5px down and to the right)
+            let shadow_offset = Point::new(4.0, 4.0);
+            let shadow_rrect = rrect.with_offset(shadow_offset);
+
+            canvas.draw_rrect(shadow_rrect, &shadow_paint);
+        }
+
+        // Draw the actual rounded rectangle
+        let unpressed_color = if let Some(active_color) = &self.active_color {
+            active_color.resolve(&resources)
+        } else {
+            Color::from_argb(0, 0, 0, 0)
+        };
+
+        let final_pressed_color = self.pressed_color.resolve(&resources);
+
+        let mut rect_paint = Paint::default();
+        if let Some(transition) = &self.transition {
+            // First draw the unpressed
+            rect_paint.set_anti_alias(true);
+            rect_paint.set_color(unpressed_color);
+            canvas.draw_rrect(rrect, &rect_paint);
+
+            // Then the alpha-blended pressed on top of it
+            let pc = final_pressed_color;
+            let color = Color::from_argb(transition.alpha(), pc.r(), pc.g(), pc.b());
+            rect_paint.set_color(color);
+            canvas.draw_rrect(rrect, &rect_paint);
+        } else {
+            rect_paint.set_color(if self.pressed {
+                final_pressed_color
+            } else {
+                unpressed_color
+            });
+            canvas.draw_rrect(rrect, &rect_paint);
+        }
+    }
+
+    pub fn set_on_pressed<F>(&mut self, f: F)
+    where
+        F: FnMut() + 'static,
+    {
+        self.on_pressed = Some(Box::new(f));
+    }
+
+    #[allow(dead_code)]
+    fn blend_colors(a: Color, b: Color, t: f32) -> Color {
+        let lerp = |start: u8, end: u8| {
+            let start_f = start as f32;
+            let end_f = end as f32;
+            (start_f + (end_f - start_f) * t).round() as u8
+        };
+
+        Color::from_argb(
+            lerp(a.a(), b.a()),
+            lerp(a.r(), b.r()),
+            lerp(a.g(), b.g()),
+            lerp(a.b(), b.b()),
+        )
+    }
+
+    pub fn render_with_rect(
+        &self,
+        rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        match self.shape {
+            ButtonShape::Circle => self.draw_circle(&rect, canvas, &resources),
+            ButtonShape::RoundedRect => self.draw_rounded_rect(&rect, canvas, &resources),
+        }
+
+        if let Some(svg) = &self.svg {
+            let mut paint = Paint::default();
+
+            let pad_x = ((rect.width() - svg.width) / 2.0).floor();
+            let pad_y = ((rect.height() - svg.height) / 2.0).floor();
+
+            // Apply tint as color filter
+            paint.set_color_filter(color_filters::blend(
+                self.tint_color.resolve(&resources),
+                BlendMode::SrcIn,
+            ));
+
+            svg.draw_with_tint(
+                canvas,
+                rect.left() + pad_x,
+                rect.top() + pad_y,
+                Some(&paint),
+            );
+        }
+
+        if self.active {
+            let xmargin = 20.0;
+            let ymargin = 5.0;
+            let height = 5.0;
+            let width = rect.width() - xmargin * 2.0;
+            let striperect = Rect::from_xywh(
+                rect.left() + xmargin,
+                rect.top() + rect.height() - ymargin - height,
+                width,
+                height,
+            );
+
+            // Draw the actual rounded rectangle
+            if let Some(navline_color) = &self.navline_color {
+                let mut rect_paint = Paint::default();
+                rect_paint.set_color(navline_color.resolve(resources));
+                rect_paint.set_anti_alias(true);
+
+                canvas.draw_rrect(RRect::new_rect_xy(striperect, 4.0, 4.0), &rect_paint);
+            }
+        }
+
+        // draw the text
+        // FIXME either fix or kill buttons with text
+        if let Some(_text) = &self.text {
+            if let Some(_font_index) = self.font_index {
+                // let font = resources.get_font_from_index(font_index);
+                let mut paint = Paint::default();
+
+                // Get width and bounds
+                // let (_, bounds): (f32, skia_safe::Rect) = font.measure_str(&text, Some(&paint));
+
+                // let pad_x = (rect.width() - bounds.width()) / 2.0;
+                // let pad_y = (rect.height() - bounds.height()) / 2.0;
+
+                canvas.save();
+                canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
+
+                let text_color = self.text_color.resolve(&resources);
+                paint.set_color(text_color);
+                // canvas.draw_str(
+                //     &text,
+                //     Point::new(rect.left() + pad_x, rect.top() + bounds.height() + pad_y),
+                //     &font,
+                //     &paint,
+                // );
+
+                canvas.restore();
+            }
+        }
+    }
+
+    pub fn render(
+        &self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        nodevec[myid].render_bg(canvas, &resources);
+
+        let rect = nodevec[myid].rect;
+
+        self.render_with_rect(&rect, canvas, &resources);
+    }
+
+    pub fn update(&mut self) {
+        let mut done = false;
+        if let Some(transition) = &mut self.transition {
+            transition.update();
+
+            done = transition.done;
+        }
+
+        if done {
+            self.transition = None;
+        }
+    }
+
+    pub fn ungrab(&mut self) {
+        if self.pressed {
+            if let Some(pressed_callback) = &mut self.on_pressed {
+                pressed_callback();
+            }
+        }
+
+        // Transition out, but only if the button was in the pressed state
+        self.transition = if self.pressed {
+            Some(Transition::new(false, PRESSED_ANIMATION_DURATION))
+        } else {
+            None
+        };
+
+        self.pressed = false;
+    }
+
+    pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
+        // println!("prssed");
+        self.pressed = !self.pressed;
+
+        self.transition = Some(Transition::new(true, PRESSED_ANIMATION_DURATION));
+
+        Some(myid)
+    }
+
+    pub fn grab_moved_with_rect(&mut self, rect: &skia_safe::Rect, pt: skia_safe::Point) {
+        let margin = 20.0;
+
+        // make a rect with expanded borders
+        let expanded_rect = skia_safe::Rect::from_xywh(
+            -margin,
+            -margin,
+            rect.width() + margin * 2.0,
+            rect.height() + margin * 2.0,
+        );
+
+        // keep the button pressed if it's within the expanded rect
+        self.pressed = expanded_rect.contains(pt);
+    }
+
+    pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {
+        self.grab_moved_with_rect(&nodevec[myid].rect, pt);
+    }
+}

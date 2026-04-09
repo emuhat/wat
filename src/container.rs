@@ -1,0 +1,176 @@
+use crate::bundle::WatBundle;
+use skia_safe::Color;
+use std::rc::Rc;
+use std::time::Duration;
+use std::time::Instant;
+
+pub struct FpsCounter {
+    buf: Vec<Duration>, // fixed‑size ring
+    max: usize,         // N
+    head: usize,        // next slot to overwrite
+    len: usize,         // number of valid samples (≤ max)
+    total: Duration,    // running sum of durations in the buffer
+    last_tick: Instant,
+}
+
+impl FpsCounter {
+    /// `max_samples` ≈ how much smoothing you want (e.g. 10)
+    pub fn new(max_samples: usize) -> Self {
+        Self {
+            buf: vec![Duration::ZERO; max_samples],
+            max: max_samples,
+            head: 0,
+            len: 0,
+            total: Duration::ZERO,
+            last_tick: Instant::now(),
+        }
+    }
+
+    /// Call once per frame; returns the smoothed FPS.
+    pub fn tick(&mut self) -> f32 {
+        let now = Instant::now();
+        let delta = now - self.last_tick;
+
+        // let delta = now - self.last_tick;
+
+        self.last_tick = now;
+
+        // Remove the old sample at `head` from the sum (only if buffer filled before)
+        if self.len == self.max {
+            self.total -= self.buf[self.head];
+        } else {
+            self.len += 1;
+        }
+
+        // Insert the new sample
+        self.buf[self.head] = delta;
+        self.total += delta;
+        self.head = (self.head + 1) % self.max;
+
+        // FPS  =  (# samples) / (total_time_of_samples)
+        if self.total.is_zero() {
+            0.0
+        } else {
+            self.len as f32 / self.total.as_secs_f32()
+        }
+    }
+}
+
+pub struct WatContainer {
+    width: f32,
+    height: f32,
+    fps: FpsCounter,
+    pub bundle: Rc<WatBundle>,
+    grabbed_id: Option<usize>,
+    grab_path: Vec<usize>,
+}
+
+impl WatContainer {
+    pub fn new(path: &str, width: f32, height: f32) -> Result<WatContainer, anyhow::Error> {
+        let bundle = crate::lua_api::parse(path)?;
+
+        Ok(WatContainer {
+            width: width,
+            height: height,
+            fps: FpsCounter::new(10),
+            bundle: bundle.into(),
+            grabbed_id: None,
+            grab_path: vec![],
+        })
+    }
+
+    pub fn render(&self, canvas: &skia_safe::Canvas) {
+        canvas.clear(Color::BLACK);
+
+        self.update_tree();
+
+        self.render_frame(canvas);
+
+        // ... render or whatever ...
+        // let current_fps = self.fps.tick();
+    }
+
+    pub fn cursor_moved(&mut self, point: skia_safe::Point) {
+        if self.grab_path.is_empty() {
+            return;
+        }
+
+        let mut new_pt = point;
+        let nodevec = &self.bundle.nodevec;
+
+        // Loop through every ID in the path
+        for id in &self.grab_path {
+            // transform the point into the child space
+            let rect = &nodevec[*id].rect;
+            new_pt = skia_safe::Point::new(new_pt.x - rect.left(), new_pt.y - rect.top());
+        }
+
+        if let Some(grabbed_id) = self.grab_path.last() {
+            self.bundle.nodevec[*grabbed_id]
+                .gizmo_node
+                .grab_moved(nodevec, *grabbed_id, new_pt);
+        }
+    }
+
+    pub fn start_grab(&mut self, point: skia_safe::Point) {
+        self.grabbed_id = self.find_grab(&self.bundle, point);
+
+        if let Some(grabbed_id) = self.grabbed_id {
+            // make the grab path
+            let mut grab_path: Vec<usize> = Vec::with_capacity(10);
+            grab_path.push(grabbed_id);
+
+            // Loop back until there is no parent ID
+            let nodevec = &self.bundle.nodevec;
+            let mut parent_id = nodevec[grabbed_id].parent_index;
+            while parent_id.is_some() {
+                grab_path.push(parent_id.unwrap());
+                parent_id = nodevec[parent_id.unwrap()].parent_index;
+            }
+            grab_path.reverse();
+
+            // for index in &grab_path {}
+
+            // Make sure we made it all the way to the root
+            if grab_path.len() > 0 && grab_path[0] == 0 {
+                self.grab_path = grab_path; // it was good, save the grab path
+            } else {
+                self.grab_path = vec![]; // no good, clear it
+            }
+        }
+    }
+
+    pub fn release_grab(&mut self) {
+        if let Some(grabbed_id) = self.grab_path.last() {
+            self.bundle.nodevec[*grabbed_id].gizmo_node.ungrab();
+        }
+
+        self.grab_path = vec![]; // release it regardless
+    }
+
+    pub fn render_frame(&self, canvas: &skia_safe::canvas::Canvas) {
+        let wat = &self.bundle.nodevec[0];
+        wat.gizmo_node.render(
+            &self.bundle.nodevec,
+            0, // root
+            canvas,
+            &self.bundle.resources,
+        );
+    }
+
+    pub fn update_tree(&self) {
+        let node = &self.bundle.nodevec[0];
+        node.gizmo_node.update(&self.bundle.nodevec, 0);
+    }
+
+    pub fn find_grab(&self, bundle: &WatBundle, point: skia_safe::Point) -> Option<usize> {
+        let root_node = &bundle.nodevec[0];
+
+        // FIXME why are we not using xfpoint??
+        if let Some(_xf_point) = root_node.check_and_transform_point(point) {
+            return root_node.gizmo_node.find_grab(&bundle.nodevec, 0, point);
+        }
+
+        None
+    }
+}

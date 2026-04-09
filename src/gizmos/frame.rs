@@ -1,0 +1,101 @@
+use crate::base::PropType;
+use crate::base::Resources;
+use crate::node::WatNode;
+use crate::parse_helpers;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+fn f32_to_u8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+pub struct FrameGizmo {
+    pub alpha: Option<f32>,
+}
+
+impl FrameGizmo {
+    pub fn render(
+        &self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        // Push a layer alpha if one was specified
+        if let Some(alpha) = self.alpha {
+            canvas.save_layer_alpha(None, f32_to_u8(alpha) as u32);
+        }
+
+        let me = &nodevec[myid];
+        let rect = &me.rect;
+        me.render_bg(canvas, &resources);
+
+        // clip and recurse for all children
+        canvas.save();
+        canvas.translate((rect.left(), rect.top()));
+        // canvas.clip_rect(rect.with_offset(root), skia_safe::ClipOp::Intersect, true);
+
+        // let new_root = Point::new(rect.left(), rect.top()).add(root);
+        for cindex in &me.child_indices {
+            nodevec[*cindex]
+                .gizmo_node
+                .render(&nodevec, *cindex, canvas, resources);
+        }
+
+        canvas.restore();
+
+        // Pop the alpha layer if present
+        if self.alpha.is_some() {
+            canvas.restore();
+        }
+    }
+
+    pub fn update(&self, nodevec: &Vec<WatNode>, myid: usize) {
+        let me = &nodevec[myid];
+        for cindex in &me.child_indices {
+            let cnode = &nodevec[*cindex];
+            cnode.gizmo_node.update(nodevec, *cindex);
+        }
+    }
+
+    pub fn find_grab(
+        &mut self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        pt: skia_safe::Point,
+    ) -> Option<usize> {
+        let me = &nodevec[myid];
+
+        // Don't allow grabbing of translucent objects
+        if self.alpha.is_some() && self.alpha.unwrap() < 1.0 {
+            return None;
+        }
+
+        for child_node_index in &me.child_indices {
+            let child = &nodevec[*child_node_index];
+
+            // Check and see if the point is in this child's rect
+            if let Some(xf_point) = child.check_and_transform_point(pt) {
+                // If so, recurse and return if we got a hit
+                let maybe_grabbed =
+                    child
+                        .gizmo_node
+                        .find_grab(nodevec, *child_node_index, xf_point);
+                if maybe_grabbed.is_some() {
+                    return maybe_grabbed;
+                }
+            }
+        }
+
+        None // nothing grabbed
+    }
+}
+
+impl FrameGizmo {
+    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<FrameGizmo>> {
+        Rc::new(RefCell::new(Self {
+            alpha: parse_helpers::get_f32_prop(props, "alpha"),
+        }))
+    }
+}

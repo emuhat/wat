@@ -1,0 +1,14 @@
+[package]
+name = "wat"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+image = { version = "0.25", features = ["jpeg", "png"] }
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
+rand = "0.8"
+reqwest = { version = "0.12", features = ["json", "blocking", "stream"] }
+resvg = "0.35"
+skia-safe = { version = "0.87.0", features = ["gl"] }
+tokio = { version = "1.43.0", features = ["full"] }

@@ -1,0 +1,138 @@
+use crate::base::PropType;
+use crate::base::Resources;
+use crate::helpers::transition::Transition;
+use crate::node::WatNode;
+use crate::parse_helpers::get_usize_prop;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+const SWITCH_DURATION: f32 = 0.15;
+
+struct ActiveSwitch {
+    switching_to_index: usize,
+    transition: Transition,
+}
+
+pub struct SwitcherGizmo {
+    pub draw_index: usize,
+    active_switch: Option<ActiveSwitch>,
+}
+
+impl SwitcherGizmo {
+    pub fn find_grab(
+        &mut self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        pt: skia_safe::Point,
+    ) -> Option<usize> {
+        // If there's a switch going on, nobody gets a grab
+        if self.active_switch.is_some() {
+            return None;
+        }
+
+        let me = &nodevec[myid];
+
+        let child_index = me.child_indices[self.draw_index];
+        let child = &nodevec[child_index];
+
+        if let Some(xf_point) = child.check_and_transform_point(pt) {
+            return child.gizmo_node.find_grab(nodevec, child_index, xf_point);
+        }
+
+        None // nothing grabbed
+    }
+
+    pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {
+        let me = &nodevec[myid];
+
+        // Update the children
+        for cindex in &me.child_indices {
+            let cnode = &nodevec[*cindex];
+            cnode.gizmo_node.update(nodevec, *cindex);
+        }
+
+        // Update the transition if there is one
+        let mut switch_to: Option<usize> = None;
+        if let Some(active_switch) = &mut self.active_switch {
+            active_switch.transition.update();
+            if active_switch.transition.done {
+                switch_to = Some(active_switch.switching_to_index);
+            }
+        }
+
+        // Finalize the switch if we're done
+        if let Some(switch_to) = switch_to {
+            self.draw_index = switch_to;
+            self.active_switch = None;
+        }
+    }
+
+    pub fn render(
+        &self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        nodevec[myid].render_bg(canvas, &resources);
+
+        let me = &nodevec[myid];
+        let rect = &me.rect;
+
+        // clip and recurse for all children
+        canvas.save();
+        canvas.translate((rect.left(), rect.top()));
+
+        // If we're fading out the current page to switch to a new one, start doing that
+        if let Some(active_switch) = &self.active_switch {
+            canvas.save_layer_alpha(None, 255 - active_switch.transition.alpha() as u32);
+        }
+
+        // render the child we care about
+        let cindex = me.child_indices[self.draw_index];
+        nodevec[cindex]
+            .gizmo_node
+            .render(&nodevec, cindex, canvas, resources);
+
+        // If we were fading out, then restore the canvas
+        if self.active_switch.is_some() {
+            canvas.restore();
+        }
+
+        // If we're switching, now render the page we're switching to
+        if let Some(active_switch) = &self.active_switch {
+            canvas.save_layer_alpha(None, active_switch.transition.alpha() as u32);
+
+            let cindex = me.child_indices[active_switch.switching_to_index];
+            nodevec[cindex]
+                .gizmo_node
+                .render(&nodevec, cindex, canvas, resources);
+
+            canvas.restore();
+        }
+
+        canvas.restore();
+    }
+
+    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<SwitcherGizmo>> {
+        Rc::new(RefCell::new(Self {
+            draw_index: get_usize_prop(props, "draw_index").unwrap_or(0),
+            active_switch: None,
+        }))
+    }
+
+    pub fn switch_to_index(&mut self, index: usize, immediate: bool) {
+        // For immediate switching just change the draw index
+        if immediate {
+            self.draw_index = index;
+        }
+        // start the switch
+        else {
+            self.active_switch = Some(ActiveSwitch {
+                switching_to_index: index,
+                transition: Transition::new(true, SWITCH_DURATION),
+            });
+        }
+    }
+}
