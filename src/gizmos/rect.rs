@@ -1,0 +1,96 @@
+use crate::base::PropType;
+use crate::node::WatNode;
+use crate::parse_helpers;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use skia_safe::{Canvas, MaskFilter, Paint, PaintStyle, RRect, Rect};
+
+pub struct RectGizmo {
+    pub color: skia_safe::Color,
+    pub corner_radius: f32,
+    pub border_color: Option<skia_safe::Color>,
+    pub border_width: f32,
+    pub shadow_color: Option<skia_safe::Color>,
+    pub shadow_offset: (f32, f32),
+    pub shadow_blur: f32,
+}
+
+impl RectGizmo {
+    pub fn render(
+        &self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        canvas: &Canvas,
+        resources: &crate::base::Resources,
+    ) {
+        let rect = &nodevec[myid].rect;
+        let skia_rect = Rect::from_xywh(rect.left(), rect.top(), rect.width(), rect.height());
+        let rrect = RRect::new_rect_xy(skia_rect, self.corner_radius, self.corner_radius);
+
+        // Drop shadow
+        if let Some(sc) = self.shadow_color {
+            let shadow_rect = Rect::from_xywh(
+                rect.left() + self.shadow_offset.0,
+                rect.top() + self.shadow_offset.1,
+                rect.width(),
+                rect.height(),
+            );
+            let shadow_rrect = RRect::new_rect_xy(shadow_rect, self.corner_radius, self.corner_radius);
+            let mut shadow_paint = Paint::default();
+            shadow_paint.set_anti_alias(true);
+            shadow_paint.set_style(PaintStyle::Fill);
+            shadow_paint.set_color(sc);
+            shadow_paint.set_mask_filter(MaskFilter::blur(
+                skia_safe::BlurStyle::Normal,
+                self.shadow_blur / 2.0,
+                None,
+            ));
+            canvas.draw_rrect(shadow_rrect, &shadow_paint);
+        }
+
+        // Fill
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(PaintStyle::Fill);
+        paint.set_color(self.color);
+        canvas.draw_rrect(rrect, &paint);
+
+        // Border
+        if let Some(bc) = self.border_color {
+            paint.set_style(PaintStyle::Stroke);
+            paint.set_stroke_width(self.border_width);
+            paint.set_color(bc);
+            canvas.draw_rrect(rrect, &paint);
+        }
+
+        // Clip children to the rounded rect and render
+        let me = &nodevec[myid];
+        if !me.child_indices.is_empty() {
+            canvas.save();
+            canvas.clip_rrect(rrect, skia_safe::ClipOp::Intersect, true);
+            canvas.translate((rect.left(), rect.top()));
+            for cindex in &me.child_indices {
+                nodevec[*cindex].gizmo_node.render(nodevec, *cindex, canvas, resources);
+            }
+            canvas.restore();
+        }
+    }
+
+    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            color: parse_helpers::get_skia_color_prop(props, "color")
+                .unwrap_or(skia_safe::Color::from_argb(255, 200, 200, 200)),
+            corner_radius: parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(0.0),
+            border_color: parse_helpers::get_skia_color_prop(props, "border_color"),
+            border_width: parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0),
+            shadow_color: parse_helpers::get_skia_color_prop(props, "shadow_color"),
+            shadow_offset: (
+                parse_helpers::get_f32_prop(props, "shadow_x").unwrap_or(0.0),
+                parse_helpers::get_f32_prop(props, "shadow_y").unwrap_or(4.0),
+            ),
+            shadow_blur: parse_helpers::get_f32_prop(props, "shadow_blur").unwrap_or(8.0),
+        }))
+    }
+}

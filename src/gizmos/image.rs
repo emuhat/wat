@@ -3,7 +3,6 @@ use crate::base::Resources;
 use crate::color::WatColor;
 use crate::node::WatNode;
 use crate::parse_helpers;
-use reqwest::Url;
 use skia_safe::CubicResampler;
 use skia_safe::PaintStyle;
 use skia_safe::Point;
@@ -22,18 +21,7 @@ pub async fn load_and_scale_image(
     target_width: f32,
     target_height: f32,
 ) -> Option<Image> {
-    // Determine if source is a URL or a file path
-    let raw_data = if Url::parse(&source).is_ok() {
-        // It's a valid URL, try to fetch it
-        let resp = reqwest::get(&source).await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.bytes().await.ok()?.to_vec()
-    } else {
-        // It's a local file path
-        std::fs::read(Path::new(&source)).ok()?
-    };
+    let raw_data = std::fs::read(Path::new(&source)).ok()?;
 
     let skia_data = Data::new_copy(&raw_data);
     let image = Image::from_encoded(skia_data)?;

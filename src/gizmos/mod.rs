@@ -1,9 +1,13 @@
 pub mod button;
 pub mod dummy;
 pub mod frame;
+pub mod graph;
 pub mod image;
 pub mod label;
 pub mod linear_gradient;
 pub mod list;
+pub mod rect;
+pub mod simple_text;
 pub mod slider;
 pub mod switcher;
+pub mod tab_bar;

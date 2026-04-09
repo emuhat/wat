@@ -8,13 +8,42 @@ use skia_safe::Contains;
 use skia_safe::Paint;
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy)]
+pub enum Direction {
+    Row,
+    Column,
+}
+
+/// Flex layout properties for nodes participating in flex layout.
+#[derive(Debug, Clone)]
+pub struct FlexProps {
+    pub flex: f32,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub min_width: Option<f32>,
+    pub min_height: Option<f32>,
+}
+
+/// Properties for nodes that act as flex containers (row/column).
+#[derive(Debug, Clone)]
+pub struct FlexContainerProps {
+    pub direction: Direction,
+    pub padding: f32,
+    pub gap: f32,
+}
+
 pub struct WatNode {
     pub gizmo_node: Gizmo,
     pub parent_index: Option<usize>,
     pub rect: skia_safe::Rect,
+    pub has_explicit_rect: bool,
     pub background_color: Option<WatColor>,
     pub id: Option<String>,
     pub child_indices: Vec<usize>,
+    /// If this node is a flex container (row/column), its layout properties.
+    pub flex_container: Option<FlexContainerProps>,
+    /// Flex properties for this node as a child of a flex container.
+    pub flex_props: Option<FlexProps>,
 }
 
 impl WatNode {
@@ -24,14 +53,54 @@ impl WatNode {
         parent_index: Option<usize>,
         resources: &Resources,
     ) -> Self {
+        let explicit_rect = parse_helpers::get_rect_prop(props);
+        let flex = parse_helpers::get_f32_prop(props, "flex");
+        let width = parse_helpers::get_f32_prop(props, "width");
+        let height = parse_helpers::get_f32_prop(props, "height");
+        let min_width = parse_helpers::get_f32_prop(props, "min_width");
+        let min_height = parse_helpers::get_f32_prop(props, "min_height");
+
+        let has_flex_props = flex.is_some() || width.is_some() || height.is_some()
+            || min_width.is_some() || min_height.is_some();
+        let flex_props = if has_flex_props {
+            Some(FlexProps {
+                flex: flex.unwrap_or(1.0),
+                width,
+                height,
+                min_width,
+                min_height,
+            })
+        } else {
+            None
+        };
+
         Self {
-            gizmo_node: gizmo_node,
-            parent_index: parent_index,
+            gizmo_node,
+            parent_index,
             id: parse_helpers::get_string_prop(props, "id"),
-            rect: parse_helpers::get_rect_prop(props).unwrap_or(skia_safe::Rect::new_empty()),
-            background_color: parse_helpers::get_color_prop(props, "background_color", &resources),
-            child_indices: vec![], // don't know these yet
+            rect: explicit_rect.unwrap_or(skia_safe::Rect::new_empty()),
+            has_explicit_rect: explicit_rect.is_some(),
+            background_color: parse_helpers::get_color_prop(props, "background_color", resources),
+            child_indices: vec![],
+            flex_container: None,
+            flex_props,
         }
+    }
+
+    pub fn from_parsed_flex_container(
+        props: &HashMap<String, PropType>,
+        gizmo_node: Gizmo,
+        parent_index: Option<usize>,
+        resources: &Resources,
+        direction: Direction,
+    ) -> Self {
+        let mut node = Self::from_parsed(props, gizmo_node, parent_index, resources);
+        node.flex_container = Some(FlexContainerProps {
+            direction,
+            padding: parse_helpers::get_f32_prop(props, "padding").unwrap_or(0.0),
+            gap: parse_helpers::get_f32_prop(props, "gap").unwrap_or(0.0),
+        });
+        node
     }
 
     pub fn check_and_transform_point(&self, pt: skia_safe::Point) -> Option<skia_safe::Point> {

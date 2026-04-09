@@ -1,7 +1,7 @@
 use crate::base::{ColorsConfigItem, ConfigItem, FontConfigItem, PackConfigItem, PropType, Resources};
 use crate::bundle::WatBundle;
 use crate::gizmo::Gizmo;
-use crate::node::WatNode;
+use crate::node::{Direction, WatNode};
 use mlua::prelude::*;
 use std::collections::HashMap;
 
@@ -153,9 +153,17 @@ fn build_node(
     // Create the gizmo
     let gizmo_node = Gizmo::make_gizmo(&typ, &props_map, resources);
 
-    // Create the node
+    // Create the node (row/column get flex container props)
     let new_index = nodevec.len();
-    let new_node = WatNode::from_parsed(&props_map, gizmo_node, parent_index, resources);
+    let new_node = match typ.as_str() {
+        "row_gizmo" => WatNode::from_parsed_flex_container(
+            &props_map, gizmo_node, parent_index, resources, Direction::Row,
+        ),
+        "column_gizmo" => WatNode::from_parsed_flex_container(
+            &props_map, gizmo_node, parent_index, resources, Direction::Column,
+        ),
+        _ => WatNode::from_parsed(&props_map, gizmo_node, parent_index, resources),
+    };
     nodevec.push(new_node);
 
     // Recurse into children
@@ -236,21 +244,28 @@ fn lua_err(e: mlua::Error) -> anyhow::Error {
     anyhow::anyhow!("{}", e)
 }
 
-/// Parse a Lua file and return a WatBundle.
-pub fn parse(path: &str) -> Result<WatBundle, anyhow::Error> {
-    let lua = Lua::new();
+const BUILDERS: &[(&str, &str)] = &[
+    ("frame", "frame_gizmo"),
+    ("row", "row_gizmo"),
+    ("column", "column_gizmo"),
+    ("button", "button_gizmo"),
+    ("slider", "slider_gizmo"),
+    ("label", "label_gizmo"),
+    ("list", "list_gizmo"),
+    ("image", "image_gizmo"),
+    ("linear_gradient", "linear_gradient_gizmo"),
+    ("switcher", "switcher_gizmo"),
+    ("graph", "graph_gizmo"),
+    ("rect", "rect_gizmo"),
+    ("text", "simple_text_gizmo"),
+    ("simple_text", "simple_text_gizmo"),
+    ("tab_bar", "tab_bar_gizmo"),
+    ("wat", "wat"),
+];
 
-    // Register builder functions
-    let builders = [
-        "frame", "button", "slider", "label", "list", "image",
-        "linear_gradient", "switcher", "wat",
-    ];
-    for name in &builders {
-        let typ = if *name == "wat" {
-            "wat".to_string()
-        } else {
-            format!("{name}_gizmo")
-        };
+fn setup_lua(lua: &Lua, path: &str) -> Result<(), anyhow::Error> {
+    for (name, typ) in BUILDERS {
+        let typ = typ.to_string();
         let func = lua.create_function(move |_, tbl: LuaTable| {
             tbl.set("_type", typ.clone())?;
             Ok(tbl)
@@ -258,44 +273,124 @@ pub fn parse(path: &str) -> Result<WatBundle, anyhow::Error> {
         lua.globals().set(*name, func).map_err(lua_err)?;
     }
 
-    // Set package.path for require()
     if let Some(dir) = std::path::Path::new(path).parent() {
         let pattern = dir.join("?.lua").to_string_lossy().to_string();
         lua.load(format!("package.path = '{pattern};' .. package.path"))
             .exec()
             .map_err(lua_err)?;
     }
+    Ok(())
+}
 
-    let source = std::fs::read_to_string(path)?;
-    let result: LuaValue = lua.load(&source).set_name(path).eval().map_err(lua_err)?;
-
-    let root_tbl = match &result {
+fn bundle_from_lua_result(result: &LuaValue) -> Result<WatBundle, anyhow::Error> {
+    let root_tbl = match result {
         LuaValue::Table(t) => t,
         _ => return Err(anyhow::anyhow!("Lua file must return a table")),
     };
 
-    let typ: String = root_tbl.get("_type")
-        .map_err(|_| anyhow::anyhow!("Root table must be a wat {{ }} call"))?;
-    if typ != "wat" {
-        return Err(anyhow::anyhow!("Root must be wat {{ }}, got {}", typ));
-    }
+    let typ: String = root_tbl.get::<String>("_type").unwrap_or_default();
 
-    // Build resources from config sections
-    let resources = build_resources(root_tbl)
-        .map_err(|e| anyhow::anyhow!("Failed to build resources: {e}"))?;
+    let (resources, root_value) = if typ == "wat" {
+        // Full wat root with config: wat { fonts = ..., colors = ..., frame { ... } }
+        let resources = build_resources(root_tbl)
+            .map_err(|e| anyhow::anyhow!("Failed to build resources: {e}"))?;
+        let children = collect_children(root_tbl);
+        if children.is_empty() {
+            return Err(anyhow::anyhow!("wat root has no child gizmos"));
+        }
+        (resources, children.into_iter().next().unwrap())
+    } else {
+        // Bare gizmo root (e.g. Glassy's `return column { ... }`)
+        let resources = Resources::from_parsed(vec![]);
+        (resources, result.clone())
+    };
 
-    // Build the node tree from child gizmos
     let mut nodevec = Vec::new();
-    let children = collect_children(root_tbl);
-
-    if children.is_empty() {
-        return Err(anyhow::anyhow!("wat root has no child gizmos"));
-    }
-
-    // Build the first child as root (matching the DSL behavior)
-    let root_child = &children[0];
-    build_node(&mut nodevec, root_child, &resources, None)
+    build_node(&mut nodevec, &root_value, &resources, None)
         .ok_or_else(|| anyhow::anyhow!("Failed to build root gizmo node"))?;
 
+    crate::layout::compute_layout(&mut nodevec);
     Ok(WatBundle::new(nodevec, resources))
+}
+
+/// One-shot parse: creates a Lua VM, executes, builds tree, drops VM.
+/// Used by Neptune's retained-tree mode.
+pub fn parse(path: &str) -> Result<WatBundle, anyhow::Error> {
+    let lua = Lua::new();
+    setup_lua(&lua, path)?;
+
+    let source = std::fs::read_to_string(path)?;
+    let result: LuaValue = lua.load(&source).set_name(path).eval().map_err(lua_err)?;
+    bundle_from_lua_result(&result)
+}
+
+/// Persistent Lua engine for reactive/data-driven mode.
+/// Keeps the VM alive so scripts can be re-executed with new data.
+pub struct LuaEngine {
+    lua: Lua,
+    compiled_func: LuaFunction,
+    layout_path: String,
+}
+
+impl LuaEngine {
+    pub fn new(path: &str) -> Result<Self, anyhow::Error> {
+        let lua = Lua::new();
+        setup_lua(&lua, path)?;
+
+        let source = std::fs::read_to_string(path)?;
+        let compiled_func = lua.load(&source)
+            .set_name(path)
+            .into_function()
+            .map_err(lua_err)?;
+
+        Ok(Self {
+            lua,
+            compiled_func,
+            layout_path: path.to_string(),
+        })
+    }
+
+    /// Execute the layout script with optional data injected as the `data` global.
+    pub fn execute(&self, data: Option<&serde_json::Value>) -> Result<WatBundle, anyhow::Error> {
+        if let Some(data) = data {
+            let data_table = json_to_lua(&self.lua, data).map_err(lua_err)?;
+            self.lua.globals().set("data", data_table).map_err(lua_err)?;
+        }
+
+        let result: LuaValue = self.compiled_func.call(()).map_err(lua_err)?;
+        bundle_from_lua_result(&result)
+    }
+
+    /// Re-read and recompile the Lua file from disk (hot reload).
+    pub fn recompile(&mut self) -> Result<(), anyhow::Error> {
+        let source = std::fs::read_to_string(&self.layout_path)?;
+        self.compiled_func = self.lua.load(&source)
+            .set_name(&*self.layout_path)
+            .into_function()
+            .map_err(lua_err)?;
+        Ok(())
+    }
+}
+
+fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> LuaResult<LuaValue> {
+    match value {
+        serde_json::Value::Null => Ok(LuaValue::Nil),
+        serde_json::Value::Bool(b) => Ok(LuaValue::Boolean(*b)),
+        serde_json::Value::Number(n) => Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0))),
+        serde_json::Value::String(s) => Ok(LuaValue::String(lua.create_string(s)?)),
+        serde_json::Value::Array(arr) => {
+            let tbl = lua.create_table()?;
+            for (i, v) in arr.iter().enumerate() {
+                tbl.raw_set(i + 1, json_to_lua(lua, v)?)?;
+            }
+            Ok(LuaValue::Table(tbl))
+        }
+        serde_json::Value::Object(map) => {
+            let tbl = lua.create_table()?;
+            for (k, v) in map {
+                tbl.set(k.as_str(), json_to_lua(lua, v)?)?;
+            }
+            Ok(LuaValue::Table(tbl))
+        }
+    }
 }

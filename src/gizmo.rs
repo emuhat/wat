@@ -7,12 +7,16 @@ use crate::base::PropType;
 use crate::gizmos::button::ButtonGizmo;
 use crate::gizmos::dummy::DummyGizmo;
 use crate::gizmos::frame::FrameGizmo;
+use crate::gizmos::graph::GraphGizmo;
 use crate::gizmos::image::ImageGizmo;
 use crate::gizmos::label::LabelGizmo;
 use crate::gizmos::linear_gradient::LinearGradientGizmo;
 use crate::gizmos::list::ListGizmo;
+use crate::gizmos::rect::RectGizmo;
+use crate::gizmos::simple_text::SimpleTextGizmo;
 use crate::gizmos::slider::SliderGizmo;
 use crate::gizmos::switcher::SwitcherGizmo;
+use crate::gizmos::tab_bar::TabBarGizmo;
 use crate::node::WatNode;
 use std::collections::HashMap;
 
@@ -24,12 +28,18 @@ pub enum Gizmo {
     Button(Rc<RefCell<ButtonGizmo>>),
     Dummy(Rc<RefCell<DummyGizmo>>),
     Frame(Rc<RefCell<FrameGizmo>>),
+    Graph(Rc<RefCell<GraphGizmo>>),
+    Row(Rc<RefCell<FrameGizmo>>),
+    Column(Rc<RefCell<FrameGizmo>>),
     Image(Rc<RefCell<ImageGizmo>>),
     Label(Rc<RefCell<LabelGizmo>>),
     LinearGradient(Rc<RefCell<LinearGradientGizmo>>),
     List(Rc<RefCell<ListGizmo>>),
+    Rect(Rc<RefCell<RectGizmo>>),
+    SimpleText(Rc<RefCell<SimpleTextGizmo>>),
     Slider(Rc<RefCell<SliderGizmo>>),
     Switcher(Rc<RefCell<SwitcherGizmo>>),
+    TabBar(Rc<RefCell<TabBarGizmo>>),
 }
 
 impl Gizmo {
@@ -42,14 +52,18 @@ impl Gizmo {
     ) {
         match self {
             Gizmo::Button(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
-            Gizmo::Dummy(rc) => {} // noop
-            Gizmo::Frame(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Dummy(_rc) => {}
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Graph(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Image(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Label(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::LinearGradient(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::List(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Rect(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::SimpleText(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Slider(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Switcher(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::TabBar(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
         }
     }
 
@@ -58,12 +72,10 @@ impl Gizmo {
             Gizmo::Button(rc) => rc.borrow_mut().update(),
             Gizmo::List(rc) => rc.borrow_mut().update(nodevec, myid),
             Gizmo::Switcher(rc) => rc.borrow_mut().update(nodevec, myid),
-            Gizmo::Frame(rc) => rc.borrow_mut().update(nodevec, myid),
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow_mut().update(nodevec, myid),
             Gizmo::Image(rc) => rc.borrow_mut().update(nodevec, myid),
-            Gizmo::Label(_) => {}
-            Gizmo::Dummy(_) => {}
-            Gizmo::LinearGradient(_) => {}
-            Gizmo::Slider(_) => {}
+            Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) | Gizmo::Slider(_) => {}
+            Gizmo::Graph(_) | Gizmo::Rect(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) => {}
         }
     }
 
@@ -72,12 +84,7 @@ impl Gizmo {
             Gizmo::Button(rc) => rc.borrow_mut().ungrab(),
             Gizmo::List(rc) => ListGizmo::ungrab(rc.clone()),
             Gizmo::Slider(rc) => rc.borrow_mut().ungrab(),
-            Gizmo::Switcher(_) => {}
-            Gizmo::Frame(_) => {}
-            Gizmo::Image(_) => {}
-            Gizmo::Label(_) => {}
-            Gizmo::Dummy(_) => {}
-            Gizmo::LinearGradient(_) => {}
+            _ => {}
         }
     }
 
@@ -92,11 +99,8 @@ impl Gizmo {
             Gizmo::List(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Switcher(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
-            Gizmo::Frame(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
-            Gizmo::Image(_) => None,
-            Gizmo::Label(_) => None,
-            Gizmo::Dummy(_) => None,
-            Gizmo::LinearGradient(_) => None,
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
+            _ => None,
         }
     }
 
@@ -105,12 +109,7 @@ impl Gizmo {
             Gizmo::Button(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::List(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
-            Gizmo::Switcher(_) => {}
-            Gizmo::Frame(_) => {}
-            Gizmo::Image(_) => {}
-            Gizmo::Label(_) => {}
-            Gizmo::Dummy(_) => {}
-            Gizmo::LinearGradient(_) => {}
+            _ => {}
         }
     }
 
@@ -125,6 +124,8 @@ impl Gizmo {
         } else {
             match obj_type {
                 "frame_gizmo" => Gizmo::Frame(FrameGizmo::from_parsed(&props_map)),
+                "row_gizmo" => Gizmo::Row(FrameGizmo::from_parsed(&props_map)),
+                "column_gizmo" => Gizmo::Column(FrameGizmo::from_parsed(&props_map)),
                 "image_gizmo" => Gizmo::Image(ImageGizmo::from_parsed(&props_map, &resources)),
                 "label_gizmo" => Gizmo::Label(LabelGizmo::from_parsed(&props_map, &resources)),
                 "list_gizmo" => Gizmo::List(ListGizmo::from_parsed(&props_map, &resources)),
@@ -134,6 +135,10 @@ impl Gizmo {
                 "linear_gradient_gizmo" => {
                     Gizmo::LinearGradient(LinearGradientGizmo::from_parsed(&props_map, &resources))
                 }
+                "graph_gizmo" => Gizmo::Graph(GraphGizmo::from_parsed(&props_map)),
+                "rect_gizmo" => Gizmo::Rect(RectGizmo::from_parsed(&props_map)),
+                "simple_text_gizmo" => Gizmo::SimpleText(SimpleTextGizmo::from_parsed(&props_map)),
+                "tab_bar_gizmo" => Gizmo::TabBar(TabBarGizmo::from_parsed(&props_map)),
                 _ => panic!("unknown gizmo type: {}", obj_type),
             }
         };
