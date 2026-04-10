@@ -44,6 +44,18 @@ pub struct WatNode {
     pub flex_container: Option<FlexContainerProps>,
     /// Flex properties for this node as a child of a flex container.
     pub flex_props: Option<FlexProps>,
+    /// Modal id to push onto the modal stack when this node is tapped.
+    pub opens: Option<String>,
+    /// JSON payload carried with the modal push. Owned by Rust; mirrored
+    /// into Lua as `data._modals[*].payload` on subsequent frames.
+    pub payload: Option<serde_json::Value>,
+    /// If true, tapping this node pops the top of the modal stack.
+    pub closes: bool,
+    /// If true, this node is absolutely positioned: its parent's flex layout
+    /// ignores it entirely (no contribution to fixed_sum, no cursor advance).
+    /// Its own rect is preserved as-is; its descendants are still laid out.
+    /// Used by the host engine to hoist modal overlays out of the flex flow.
+    pub absolute: bool,
 }
 
 impl WatNode {
@@ -84,6 +96,10 @@ impl WatNode {
             child_indices: vec![],
             flex_container: None,
             flex_props,
+            opens: parse_helpers::get_string_prop(props, "opens"),
+            payload: None,
+            closes: parse_helpers::get_bool_prop(props, "closes").unwrap_or(false),
+            absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
         }
     }
 

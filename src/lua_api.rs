@@ -87,6 +87,11 @@ fn extract_props(tbl: &LuaTable) -> HashMap<String, PropType> {
                 continue;
             }
 
+            // `payload` is extracted separately as JSON in build_node; skip here.
+            if key_str == "payload" {
+                continue;
+            }
+
             // Skip child tables that are gizmo nodes (have a _type string key)
             if let LuaValue::Table(ref child_tbl) = value {
                 if child_tbl.get::<String>("_type").is_ok() {
@@ -100,6 +105,62 @@ fn extract_props(tbl: &LuaTable) -> HashMap<String, PropType> {
         }
     }
     props
+}
+
+/// Convert a Lua value to a serde_json::Value. Used for the `payload` key on
+/// tappable nodes, which is forwarded through Rust (modal stack) and re-injected
+/// into Lua on later frames as JSON. Functions, userdata, etc. become Null.
+fn lua_value_to_json(value: &LuaValue) -> serde_json::Value {
+    match value {
+        LuaValue::Nil => serde_json::Value::Null,
+        LuaValue::Boolean(b) => serde_json::Value::Bool(*b),
+        LuaValue::Integer(n) => serde_json::Value::Number((*n).into()),
+        LuaValue::Number(n) => serde_json::Number::from_f64(*n)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        LuaValue::String(s) => s
+            .to_str()
+            .map(|s| serde_json::Value::String(s.to_string()))
+            .unwrap_or(serde_json::Value::Null),
+        LuaValue::Table(tbl) => {
+            // Array if it has a positive raw_len and no non-integer keys; otherwise object.
+            let len = tbl.raw_len();
+            let mut has_non_int_keys = false;
+            if let Ok(pairs) = tbl.clone().pairs::<LuaValue, LuaValue>().collect::<Result<Vec<_>, _>>() {
+                for (k, _) in &pairs {
+                    if !matches!(k, LuaValue::Integer(_)) {
+                        has_non_int_keys = true;
+                        break;
+                    }
+                }
+                if !has_non_int_keys && len > 0 {
+                    let mut arr = Vec::with_capacity(len);
+                    for i in 1..=len {
+                        if let Ok(v) = tbl.raw_get::<LuaValue>(i) {
+                            arr.push(lua_value_to_json(&v));
+                        }
+                    }
+                    serde_json::Value::Array(arr)
+                } else {
+                    let mut map = serde_json::Map::new();
+                    for (k, v) in pairs {
+                        let key = match k {
+                            LuaValue::String(s) => s.to_str().ok().map(|s| s.to_string()),
+                            LuaValue::Integer(n) => Some(n.to_string()),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            map.insert(key, lua_value_to_json(&v));
+                        }
+                    }
+                    serde_json::Value::Object(map)
+                }
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        _ => serde_json::Value::Null,
+    }
 }
 
 /// Collect child gizmo nodes from the array portion of a Lua table.
@@ -155,7 +216,7 @@ fn build_node(
 
     // Create the node (row/column get flex container props)
     let new_index = nodevec.len();
-    let new_node = match typ.as_str() {
+    let mut new_node = match typ.as_str() {
         "row_gizmo" => WatNode::from_parsed_flex_container(
             &props_map, gizmo_node, parent_index, resources, Direction::Row,
         ),
@@ -164,6 +225,14 @@ fn build_node(
         ),
         _ => WatNode::from_parsed(&props_map, gizmo_node, parent_index, resources),
     };
+
+    // Extract payload as JSON directly from the Lua table (bypasses PropType).
+    if let Ok(payload_val) = tbl.get::<LuaValue>("payload") {
+        if !matches!(payload_val, LuaValue::Nil) {
+            new_node.payload = Some(lua_value_to_json(&payload_val));
+        }
+    }
+
     nodevec.push(new_node);
 
     // Recurse into children
@@ -273,6 +342,50 @@ fn setup_lua(lua: &Lua, path: &str) -> Result<(), anyhow::Error> {
         lua.globals().set(*name, func).map_err(lua_err)?;
     }
 
+    // `modal { ... }` — wraps its children in a fullscreen dim backdrop frame
+    // tagged with the `_wat_modal_root` sentinel id and `closes = true`, so the
+    // engine can size it to viewport and backdrop-taps dismiss. The caller is
+    // responsible for positioning/styling the modal content (e.g. a centered
+    // column with explicit rect).
+    //
+    // `register_modal(id, fn)` stores a modal template for later dispatch.
+    // `_wat_finalize(tree)` is called by LuaEngine::execute after the user's
+    // layout function returns. It consults `data._modals` (maintained by the
+    // host engine) and, if a modal is active and its id is registered, calls
+    // the template with the payload and appends the returned subtree as a
+    // child of the layout root — so author code never has to touch the
+    // modal stack plumbing.
+    lua.load(r##"
+function modal(t)
+  local root = {
+    id = "_wat_modal_root",
+    background_color = "#000000aa",
+    closes = true,
+  }
+  for i = 1, #t do root[i] = t[i] end
+  return frame(root)
+end
+
+_wat_modal_registry = _wat_modal_registry or {}
+function register_modal(id, fn)
+  _wat_modal_registry[id] = fn
+end
+
+function _wat_finalize(tree)
+  if type(tree) ~= "table" then return tree end
+  local modals = (data and data._modals) or {}
+  local top = modals[#modals]
+  if not top then return tree end
+  local fn = _wat_modal_registry[top.id]
+  if not fn then return tree end
+  local ok, subtree = pcall(fn, top.payload)
+  if ok and type(subtree) == "table" then
+    tree[#tree + 1] = subtree
+  end
+  return tree
+end
+"##).exec().map_err(lua_err)?;
+
     if let Some(dir) = std::path::Path::new(path).parent() {
         let pattern = dir.join("?.lua").to_string_lossy().to_string();
         lua.load(format!("package.path = '{pattern};' .. package.path"))
@@ -358,11 +471,21 @@ impl LuaEngine {
         }
 
         let result: LuaValue = self.compiled_func.call(()).map_err(lua_err)?;
+
+        // Run the modal finalizer: consults `data._modals` and appends the
+        // top-of-stack modal's registered template to the result.
+        let finalize: LuaFunction = self.lua.globals().get("_wat_finalize").map_err(lua_err)?;
+        let result: LuaValue = finalize.call(result).map_err(lua_err)?;
+
         bundle_from_lua_result(&result)
     }
 
     /// Re-read and recompile the Lua file from disk (hot reload).
     pub fn recompile(&mut self) -> Result<(), anyhow::Error> {
+        // Clear require cache so modules like common.lua get reloaded
+        self.lua.load("for k in pairs(package.loaded) do package.loaded[k] = nil end")
+            .exec()
+            .map_err(lua_err)?;
         let source = std::fs::read_to_string(&self.layout_path)?;
         self.compiled_func = self.lua.load(&source)
             .set_name(&*self.layout_path)

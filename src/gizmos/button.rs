@@ -24,6 +24,7 @@ enum ButtonShape {
 pub struct ButtonGizmo {
     pub text: Option<String>,
     pub text_color: WatColor,
+    pub text_size: f32,
     pub font_index: Option<usize>,
     pub pressed: bool,
     pub active: bool,
@@ -70,15 +71,16 @@ impl ButtonGizmo {
         Rc::new(RefCell::new(ButtonGizmo {
             text: get_string_prop(props, "text"),
             text_color: parse_helpers::get_color_prop(props, "text_color", &resources)
-                .unwrap_or(WatColor::from(Color::BLACK)),
+                .unwrap_or_else(|| WatColor::from(Color::BLACK)),
+            text_size: parse_helpers::get_f32_prop(props, "text_size").unwrap_or(24.0),
             font_index: resources.index_from_font_key(get_string_prop(props, "font")),
             navline: parse_helpers::get_bool_prop(props, "navline").unwrap_or(false),
             active_color: parse_helpers::get_color_prop(props, "active_color", &resources),
             navline_color: parse_helpers::get_color_prop(props, "navline_color", &resources),
             tint_color: parse_helpers::get_color_prop(props, "tint_color", &resources)
-                .unwrap_or(WatColor::from(Color::WHITE)),
+                .unwrap_or_else(|| WatColor::from(Color::WHITE)),
             shadow_color: parse_helpers::get_color_prop(props, "shadow_color", &resources)
-                .unwrap_or(WatColor::from(Color::from_argb(128, 0, 0, 0))),
+                .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0))),
             pressed: false,
             active: parse_helpers::get_bool_prop(props, "active").unwrap_or(false),
             shadow_offset_x: parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0),
@@ -87,7 +89,7 @@ impl ButtonGizmo {
                 .unwrap_or(4.0),
             shadow: parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false),
             pressed_color: parse_helpers::get_color_prop(props, "pressed_color", &resources)
-                .unwrap_or(WatColor::from_name("action_pressed".to_string(), resources)),
+                .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources)),
             shape: shape,
             on_pressed: None,
             transition: None,
@@ -301,31 +303,34 @@ impl ButtonGizmo {
             }
         }
 
-        // draw the text
-        // FIXME either fix or kill buttons with text
-        if let Some(_text) = &self.text {
-            if let Some(_font_index) = self.font_index {
-                // let font = resources.get_font_from_index(font_index);
-                let mut paint = Paint::default();
+        // draw the text, centered in the button rect. If no font was declared
+        // via the `font` prop, fall back to the system default typeface (same
+        // approach as SimpleTextGizmo).
+        if let Some(text) = &self.text {
+            let owned_font: Option<skia_safe::Font>;
+            let font_ref: &skia_safe::Font = if let Some(font_index) = self.font_index {
+                resources.get_font_from_index(font_index)
+            } else {
+                let font_mgr = skia_safe::FontMgr::default();
+                let typeface = font_mgr
+                    .legacy_make_typeface(None, skia_safe::FontStyle::bold())
+                    .expect("default typeface");
+                owned_font = Some(skia_safe::Font::from_typeface(&typeface, self.text_size));
+                owned_font.as_ref().unwrap()
+            };
 
-                // Get width and bounds
-                // let (_, bounds): (f32, skia_safe::Rect) = font.measure_str(&text, Some(&paint));
+            let mut text_paint = Paint::default();
+            text_paint.set_anti_alias(true);
+            text_paint.set_color(self.text_color.resolve(&resources));
 
-                // let pad_x = (rect.width() - bounds.width()) / 2.0;
-                // let pad_y = (rect.height() - bounds.height()) / 2.0;
+            let (text_width, bounds) = font_ref.measure_str(text, Some(&text_paint));
+            let x = rect.left() + (rect.width() - text_width) / 2.0;
+            let y = rect.top() + (rect.height() + bounds.height()) / 2.0;
 
+            if let Some(blob) = skia_safe::TextBlob::from_str(text, font_ref) {
                 canvas.save();
                 canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
-
-                let text_color = self.text_color.resolve(&resources);
-                paint.set_color(text_color);
-                // canvas.draw_str(
-                //     &text,
-                //     Point::new(rect.left() + pad_x, rect.top() + bounds.height() + pad_y),
-                //     &font,
-                //     &paint,
-                // );
-
+                canvas.draw_text_blob(&blob, (x, y), &text_paint);
                 canvas.restore();
             }
         }

@@ -33,6 +33,14 @@ impl WatBundle {
         }
     }
 
+    /// Find the first node in the bundle whose id matches `target_id`.
+    /// Linear scan — cheap for the small trees we build.
+    pub fn find_node_by_id(&self, target_id: &str) -> Option<usize> {
+        self.nodevec
+            .iter()
+            .position(|n| n.id.as_deref() == Some(target_id))
+    }
+
     pub fn child_for_id(
         &self,
         parent_index: usize,

@@ -41,7 +41,14 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
     };
 
     let container_rect = container.rect;
-    let child_indices: Vec<usize> = container.child_indices.clone();
+    // Absolute children are skipped entirely by flex: no size contribution,
+    // no cursor advance, no rect assignment. Their rects are left as-is.
+    let child_indices: Vec<usize> = container
+        .child_indices
+        .iter()
+        .copied()
+        .filter(|&ci| !nodevec[ci].absolute)
+        .collect();
 
     if child_indices.is_empty() {
         return;
