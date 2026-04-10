@@ -113,11 +113,32 @@ impl Gizmo {
         }
     }
 
+    /// Short string identifier matching the `_type` tag Lua emits for each
+    /// builder (`button_gizmo`, `frame_gizmo`, etc.). Used by reconciliation
+    /// to decide whether an old gizmo can be reused for a new node.
+    pub fn type_str(&self) -> &'static str {
+        match self {
+            Gizmo::Button(_) => "button_gizmo",
+            Gizmo::Dummy(_) => "_dummy",
+            Gizmo::Frame(_) => "frame_gizmo",
+            Gizmo::Row(_) => "row_gizmo",
+            Gizmo::Column(_) => "column_gizmo",
+            Gizmo::Graph(_) => "graph_gizmo",
+            Gizmo::Image(_) => "image_gizmo",
+            Gizmo::Label(_) => "label_gizmo",
+            Gizmo::LinearGradient(_) => "linear_gradient_gizmo",
+            Gizmo::List(_) => "list_gizmo",
+            Gizmo::Rect(_) => "rect_gizmo",
+            Gizmo::SimpleText(_) => "simple_text_gizmo",
+            Gizmo::Slider(_) => "slider_gizmo",
+            Gizmo::Switcher(_) => "switcher_gizmo",
+            Gizmo::TabBar(_) => "tab_bar_gizmo",
+        }
+    }
+
     /// Refresh immutable prop fields on an existing gizmo instance from a
     /// fresh `props` map, preserving runtime state (button pressed, slider
-    /// position, list FSM, image receivers, etc.). This is the entry point
-    /// Step B's reconciliation will use; in Step A it is wired but not
-    /// called on the hot path.
+    /// position, list FSM, image receivers, etc.).
     pub fn apply_props(
         &self,
         props: &HashMap<String, PropType>,

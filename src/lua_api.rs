@@ -180,6 +180,174 @@ fn collect_children(tbl: &LuaTable) -> Vec<LuaValue> {
     children
 }
 
+/// Build a `scoped path → [old node indices]` map from an existing nodevec.
+/// Ids are scoped by their nearest id'd ancestor: `root/toolbar/save`, not
+/// global. A `Vec<usize>` allows duplicate sibling ids within a scope (they
+/// get consumed one at a time during reconciliation via `pop`).
+fn build_path_index(nodevec: &[WatNode]) -> HashMap<String, Vec<usize>> {
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    if !nodevec.is_empty() {
+        let mut path_stack: Vec<String> = Vec::new();
+        index_recurse(nodevec, 0, &mut path_stack, &mut index);
+    }
+    index
+}
+
+fn index_recurse(
+    nodevec: &[WatNode],
+    idx: usize,
+    path_stack: &mut Vec<String>,
+    index: &mut HashMap<String, Vec<usize>>,
+) {
+    let node = &nodevec[idx];
+    let pushed = if let Some(id) = &node.id {
+        let scoped = if path_stack.is_empty() {
+            id.clone()
+        } else {
+            format!("{}/{}", path_stack.join("/"), id)
+        };
+        index.entry(scoped).or_default().push(idx);
+        path_stack.push(id.clone());
+        true
+    } else {
+        false
+    };
+    // Clone indices since the recursion borrows nodevec again.
+    let kids: Vec<usize> = node.child_indices.clone();
+    for child in kids {
+        index_recurse(nodevec, child, path_stack, index);
+    }
+    if pushed {
+        path_stack.pop();
+    }
+}
+
+/// Reconcile a Lua tree against an old node pool. For each node with an id,
+/// looks up the scoped path in `old_path_index`; on hit with matching gizmo
+/// type, `mem::replace`s the old Gizmo out of the old pool and calls
+/// `apply_props` — preserving any runtime state the Gizmo holds (button
+/// `pressed`, list FSM, image receivers, slider position, etc.). On miss or
+/// type mismatch, constructs fresh via `Gizmo::make_gizmo`.
+fn reconcile_node(
+    value: &LuaValue,
+    parent_index: Option<usize>,
+    id_path_stack: &mut Vec<String>,
+    new_nodevec: &mut Vec<WatNode>,
+    old_nodevec: &mut [WatNode],
+    old_path_index: &mut HashMap<String, Vec<usize>>,
+    resources: &Resources,
+) -> Option<usize> {
+    let tbl = match value {
+        LuaValue::Table(t) => t,
+        _ => return None,
+    };
+
+    let typ: String = tbl.get("_type").ok()?;
+
+    // Extract properties and handle usepacks (same as build_node).
+    let mut props_map = HashMap::new();
+    if let Ok(LuaValue::String(pack_id)) = tbl.get::<LuaValue>("usepack") {
+        if let Ok(pack_id_str) = pack_id.to_str() {
+            let pack_id_string = pack_id_str.to_string();
+            if let Some(pack_props) = resources.pack_map.get(&pack_id_string) {
+                props_map.extend(pack_props.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+    let explicit_props = extract_props(tbl);
+    props_map.extend(explicit_props);
+
+    // Scoped id path for reuse lookup.
+    let local_id: Option<String> = crate::parse_helpers::get_string_prop(&props_map, "id");
+    let scoped_path: Option<String> = local_id.as_ref().map(|id| {
+        if id_path_stack.is_empty() {
+            id.clone()
+        } else {
+            format!("{}/{}", id_path_stack.join("/"), id)
+        }
+    });
+
+    // Try to reuse an old gizmo by scoped path (type must match).
+    let reused_gizmo: Option<Gizmo> = scoped_path.as_ref().and_then(|path| {
+        let old_indices = old_path_index.get_mut(path)?;
+        while let Some(old_idx) = old_indices.pop() {
+            if old_nodevec[old_idx].gizmo_node.type_str() == typ {
+                // Steal the Gizmo out of the old slot; leave a Dummy behind.
+                let stolen = std::mem::replace(
+                    &mut old_nodevec[old_idx].gizmo_node,
+                    Gizmo::Dummy(std::rc::Rc::new(std::cell::RefCell::new(
+                        crate::gizmos::dummy::DummyGizmo {},
+                    ))),
+                );
+                stolen.apply_props(&props_map, resources);
+                return Some(stolen);
+            }
+            // Type mismatch: this old index is abandoned; keep popping.
+        }
+        None
+    });
+
+    let gizmo_node =
+        reused_gizmo.unwrap_or_else(|| Gizmo::make_gizmo(&typ, &props_map, resources));
+
+    // Build the WatNode (same as build_node).
+    let new_index = new_nodevec.len();
+    let mut new_node = match typ.as_str() {
+        "row_gizmo" => WatNode::from_parsed_flex_container(
+            &props_map,
+            gizmo_node,
+            parent_index,
+            resources,
+            Direction::Row,
+        ),
+        "column_gizmo" => WatNode::from_parsed_flex_container(
+            &props_map,
+            gizmo_node,
+            parent_index,
+            resources,
+            Direction::Column,
+        ),
+        _ => WatNode::from_parsed(&props_map, gizmo_node, parent_index, resources),
+    };
+
+    if let Ok(payload_val) = tbl.get::<LuaValue>("payload") {
+        if !matches!(payload_val, LuaValue::Nil) {
+            new_node.payload = Some(lua_value_to_json(&payload_val));
+        }
+    }
+
+    new_nodevec.push(new_node);
+
+    // Recurse into children, pushing/popping id scope.
+    let pushed = local_id.is_some();
+    if let Some(id) = &local_id {
+        id_path_stack.push(id.clone());
+    }
+
+    let children = collect_children(tbl);
+    let mut child_indices = Vec::new();
+    for child in &children {
+        if let Some(idx) = reconcile_node(
+            child,
+            Some(new_index),
+            id_path_stack,
+            new_nodevec,
+            old_nodevec,
+            old_path_index,
+            resources,
+        ) {
+            child_indices.push(idx);
+        }
+    }
+
+    if pushed {
+        id_path_stack.pop();
+    }
+
+    new_nodevec[new_index].child_indices = child_indices;
+    Some(new_index)
+}
+
 /// Recursively build the node tree from a Lua gizmo table.
 fn build_node(
     nodevec: &mut Vec<WatNode>,
@@ -438,11 +606,16 @@ pub fn parse(path: &str) -> Result<WatBundle, anyhow::Error> {
 }
 
 /// Persistent Lua engine for reactive/data-driven mode.
-/// Keeps the VM alive so scripts can be re-executed with new data.
+/// Keeps the VM alive so scripts can be re-executed with new data. Holds the
+/// current `WatBundle` across re-evaluations; each `execute()` reconciles the
+/// freshly-built Lua tree against the previous bundle, preserving gizmo
+/// runtime state (button press animations, slider drags, list scroll, image
+/// loads, etc.) for any node with a stable scoped id.
 pub struct LuaEngine {
     lua: Lua,
     compiled_func: LuaFunction,
     layout_path: String,
+    current: Option<WatBundle>,
 }
 
 impl LuaEngine {
@@ -460,11 +633,19 @@ impl LuaEngine {
             lua,
             compiled_func,
             layout_path: path.to_string(),
+            current: None,
         })
     }
 
-    /// Execute the layout script with optional data injected as the `data` global.
-    pub fn execute(&self, data: Option<&serde_json::Value>) -> Result<WatBundle, anyhow::Error> {
+    /// Execute the layout script with optional data injected as the `data`
+    /// global. On success, the engine's internal `current` bundle is updated
+    /// via id-keyed reconciliation: gizmos whose scoped path matched a node
+    /// in the previous bundle are reused (their state is preserved); the
+    /// rest are built fresh. A shared borrow of the new bundle is returned.
+    pub fn execute(
+        &mut self,
+        data: Option<&serde_json::Value>,
+    ) -> Result<&WatBundle, anyhow::Error> {
         if let Some(data) = data {
             let data_table = json_to_lua(&self.lua, data).map_err(lua_err)?;
             self.lua.globals().set("data", data_table).map_err(lua_err)?;
@@ -477,10 +658,81 @@ impl LuaEngine {
         let finalize: LuaFunction = self.lua.globals().get("_wat_finalize").map_err(lua_err)?;
         let result: LuaValue = finalize.call(result).map_err(lua_err)?;
 
-        bundle_from_lua_result(&result)
+        self.reconcile_root(&result)?;
+        Ok(self.current.as_ref().unwrap())
     }
 
-    /// Re-read and recompile the Lua file from disk (hot reload).
+    /// Split out so tests can drive reconciliation with a crafted Lua value
+    /// without going through the full Lua call path.
+    fn reconcile_root(&mut self, result: &LuaValue) -> Result<(), anyhow::Error> {
+        let root_tbl = match result {
+            LuaValue::Table(t) => t,
+            _ => return Err(anyhow::anyhow!("Lua must return a table")),
+        };
+
+        let typ: String = root_tbl.get::<String>("_type").unwrap_or_default();
+
+        let (resources, root_value) = if typ == "wat" {
+            let resources = build_resources(root_tbl)
+                .map_err(|e| anyhow::anyhow!("Failed to build resources: {e}"))?;
+            let children = collect_children(root_tbl);
+            if children.is_empty() {
+                return Err(anyhow::anyhow!("wat root has no child gizmos"));
+            }
+            (resources, children.into_iter().next().unwrap())
+        } else {
+            // Bare gizmo root (e.g. Glassy's `return column { ... }`)
+            let resources = Resources::from_parsed(vec![]);
+            (resources, result.clone())
+        };
+
+        // Cannibalize the old bundle's nodevec: `reconcile_node` will steal
+        // gizmos out of it via `mem::replace` for id-matched reuse. Unused
+        // leftovers are dropped when `old_nodevec` falls out of scope.
+        let mut old_nodevec: Vec<WatNode> = self
+            .current
+            .take()
+            .map(|b| b.nodevec)
+            .unwrap_or_default();
+        let mut old_path_index = build_path_index(&old_nodevec);
+
+        let mut new_nodevec = Vec::with_capacity(old_nodevec.len().max(16));
+        let mut id_path_stack: Vec<String> = Vec::new();
+        reconcile_node(
+            &root_value,
+            None,
+            &mut id_path_stack,
+            &mut new_nodevec,
+            &mut old_nodevec,
+            &mut old_path_index,
+            &resources,
+        )
+        .ok_or_else(|| anyhow::anyhow!("Failed to build root gizmo node"))?;
+
+        crate::layout::compute_layout(&mut new_nodevec);
+        self.current = Some(WatBundle::new(new_nodevec, resources));
+        Ok(())
+    }
+
+    /// Shared access to the current bundle (read path for rendering, hit
+    /// testing, etc.).
+    pub fn bundle(&self) -> Option<&WatBundle> {
+        self.current.as_ref()
+    }
+
+    /// Exclusive access to the current bundle. Hosts use this for
+    /// post-execute mutations like forcing the root rect to viewport or
+    /// hoisting the modal root. After mutating, the host is responsible for
+    /// re-running `wat::layout::compute_layout` if layout-affecting fields
+    /// changed.
+    pub fn bundle_mut(&mut self) -> Option<&mut WatBundle> {
+        self.current.as_mut()
+    }
+
+    /// Re-read and recompile the Lua file from disk (hot reload). Does not
+    /// clear `current`; the next `execute` will reconcile the new tree
+    /// against the current one, preserving state for any nodes whose scoped
+    /// ids survived the edit.
     pub fn recompile(&mut self) -> Result<(), anyhow::Error> {
         // Clear require cache so modules like common.lua get reloaded
         self.lua.load("for k in pairs(package.loaded) do package.loaded[k] = nil end")
@@ -515,5 +767,160 @@ fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> LuaResult<LuaValue> {
             }
             Ok(LuaValue::Table(tbl))
         }
+    }
+}
+
+#[cfg(test)]
+impl LuaEngine {
+    /// Test-only constructor that loads Lua source from a string instead of
+    /// a file. The dummy path is used only for `setup_lua`'s package.path
+    /// parent-directory logic, which is a no-op when the path has no parent.
+    pub(crate) fn from_source_for_test(source: &str) -> Result<Self, anyhow::Error> {
+        let lua = Lua::new();
+        setup_lua(&lua, "test.lua")?;
+        let compiled_func = lua
+            .load(source)
+            .set_name("test.lua")
+            .into_function()
+            .map_err(lua_err)?;
+        Ok(Self {
+            lua,
+            compiled_func,
+            layout_path: "test.lua".to_string(),
+            current: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn button_ptr(engine: &LuaEngine, id: &str) -> usize {
+        let bundle = engine.bundle().expect("bundle present");
+        let idx = bundle.find_node_by_id(id).expect("id found");
+        match &bundle.nodevec[idx].gizmo_node {
+            Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
+            other => panic!("expected Button, got {}", other.type_str()),
+        }
+    }
+
+    #[test]
+    fn reconciliation_preserves_rc_identity() {
+        let source = r##"
+return column {
+  button { id = "foo" },
+  button { id = "bar" },
+}
+"##;
+        let mut engine = LuaEngine::from_source_for_test(source).unwrap();
+        engine.execute(None).unwrap();
+        let foo1 = button_ptr(&engine, "foo");
+        let bar1 = button_ptr(&engine, "bar");
+        engine.execute(None).unwrap();
+        let foo2 = button_ptr(&engine, "foo");
+        let bar2 = button_ptr(&engine, "bar");
+        assert_eq!(foo1, foo2, "foo button Rc preserved across reconcile");
+        assert_eq!(bar1, bar2, "bar button Rc preserved across reconcile");
+    }
+
+    #[test]
+    fn reconciliation_scoped_paths_isolate_id_collisions() {
+        // Two columns with different ids, each containing a button with the
+        // same local id "save". The scoped paths are "a/save" and "b/save",
+        // so they don't collide — both should preserve Rc identity.
+        let source = r##"
+return frame {
+  column { id = "a", button { id = "save" } },
+  column { id = "b", button { id = "save" } },
+}
+"##;
+        let mut engine = LuaEngine::from_source_for_test(source).unwrap();
+        engine.execute(None).unwrap();
+        let bundle = engine.bundle().unwrap();
+        // Find the two columns and their buttons
+        let a_col = bundle.find_node_by_id("a").unwrap();
+        let b_col = bundle.find_node_by_id("b").unwrap();
+        let a_save = bundle.nodevec[a_col].child_indices[0];
+        let b_save = bundle.nodevec[b_col].child_indices[0];
+        let a_ptr_1 = match &bundle.nodevec[a_save].gizmo_node {
+            Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
+            _ => panic!("expected button"),
+        };
+        let b_ptr_1 = match &bundle.nodevec[b_save].gizmo_node {
+            Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
+            _ => panic!("expected button"),
+        };
+        assert_ne!(a_ptr_1, b_ptr_1, "distinct scopes produce distinct rcs");
+
+        engine.execute(None).unwrap();
+        let bundle = engine.bundle().unwrap();
+        let a_col = bundle.find_node_by_id("a").unwrap();
+        let b_col = bundle.find_node_by_id("b").unwrap();
+        let a_save = bundle.nodevec[a_col].child_indices[0];
+        let b_save = bundle.nodevec[b_col].child_indices[0];
+        let a_ptr_2 = match &bundle.nodevec[a_save].gizmo_node {
+            Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
+            _ => panic!("expected button"),
+        };
+        let b_ptr_2 = match &bundle.nodevec[b_save].gizmo_node {
+            Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
+            _ => panic!("expected button"),
+        };
+        assert_eq!(a_ptr_1, a_ptr_2, "a/save rc preserved");
+        assert_eq!(b_ptr_1, b_ptr_2, "b/save rc preserved");
+    }
+
+    #[test]
+    fn duplicate_sibling_ids_do_not_crash() {
+        // Two sibling buttons with the same id under the same scope. This
+        // is a duplicate scoped path. Reconciliation should consume one
+        // match per occurrence without panicking.
+        let source = r##"
+return column {
+  button { id = "dup" },
+  button { id = "dup" },
+}
+"##;
+        let mut engine = LuaEngine::from_source_for_test(source).unwrap();
+        engine.execute(None).unwrap();
+        let n1 = engine.bundle().unwrap().nodevec.len();
+        assert_eq!(n1, 3, "column + two buttons");
+        engine.execute(None).unwrap();
+        let n2 = engine.bundle().unwrap().nodevec.len();
+        assert_eq!(n2, 3, "still column + two buttons after reconcile");
+    }
+
+    #[test]
+    fn type_change_at_same_id_falls_through_to_fresh_build() {
+        // First execute yields a Button at id "x"; second execute's Lua
+        // returns a Label at id "x". The scoped path matches but the type
+        // differs, so reconciliation should construct a fresh Label.
+        //
+        // We simulate a type change by toggling a Lua global between runs.
+        let source = r##"
+if _type_flip then
+  return column { label { id = "x" } }
+else
+  return column { button { id = "x" } }
+end
+"##;
+        let mut engine = LuaEngine::from_source_for_test(source).unwrap();
+        engine.execute(None).unwrap();
+        let bundle = engine.bundle().unwrap();
+        let idx = bundle.find_node_by_id("x").unwrap();
+        assert_eq!(bundle.nodevec[idx].gizmo_node.type_str(), "button_gizmo");
+
+        // Flip the global and re-execute.
+        engine
+            .lua
+            .globals()
+            .set("_type_flip", true)
+            .unwrap();
+        engine.execute(None).unwrap();
+        let bundle = engine.bundle().unwrap();
+        let idx = bundle.find_node_by_id("x").unwrap();
+        assert_eq!(bundle.nodevec[idx].gizmo_node.type_str(), "label_gizmo");
     }
 }
