@@ -149,34 +149,56 @@ impl SliderGizmo {
         canvas.draw_circle(center, radius, &stroke_paint);
     }
 
-    pub fn from_parsed(
-        props: &HashMap<String, PropType>,
-        resources: &Resources,
-    ) -> Rc<RefCell<SliderGizmo>> {
-        Rc::new(RefCell::new(SliderGizmo {
-            bar_fill_color: parse_helpers::get_color_prop(props, "bar_fill_color", &resources)
-                .unwrap_or(WatColor::from(Color::GREEN)),
-            bar_stroke_color: parse_helpers::get_color_prop(props, "bar_stroke_color", &resources)
-                .unwrap_or(WatColor::from(Color::RED)),
-            knob_fill_color: parse_helpers::get_color_prop(props, "knob_fill_color", &resources)
-                .unwrap_or(WatColor::from(Color::BLUE)),
-            knob_stroke_color: parse_helpers::get_color_prop(
-                props,
-                "knob_stroke_color",
-                &resources,
-            )
-            .unwrap_or(WatColor::from(Color::BLUE)),
+    fn new_empty() -> Self {
+        Self {
+            bar_fill_color: WatColor::from(Color::GREEN),
+            bar_stroke_color: WatColor::from(Color::RED),
+            knob_fill_color: WatColor::from(Color::BLUE),
+            knob_stroke_color: WatColor::from(Color::BLUE),
             slider_pos: 0.2,
             pressed: false,
             on_value_changed: None,
             on_ungrab: None,
-            shadow_offset_x: parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0),
-            shadow_offset_y: parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0),
-            shadow_blur_radius: parse_helpers::get_f32_prop(props, "shadow_blur_radius")
-                .unwrap_or(4.0),
-            shadow_color: parse_helpers::get_color_prop(props, "shadow_color", &resources)
-                .unwrap_or(WatColor::from(Color::from_argb(128, 0, 0, 0))),
-        }))
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_blur_radius: 4.0,
+            shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
+        }
+    }
+
+    /// Apply immutable prop fields. Preserves `slider_pos`, `pressed`,
+    /// `on_value_changed`, `on_ungrab`. NOTE: `slider_pos` is currently
+    /// treated as pure state (not a prop); Step B will add an `initialized`
+    /// gate that reads it from props on first apply only.
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) {
+        self.bar_fill_color = parse_helpers::get_color_prop(props, "bar_fill_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::GREEN));
+        self.bar_stroke_color = parse_helpers::get_color_prop(props, "bar_stroke_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::RED));
+        self.knob_fill_color = parse_helpers::get_color_prop(props, "knob_fill_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::BLUE));
+        self.knob_stroke_color =
+            parse_helpers::get_color_prop(props, "knob_stroke_color", resources)
+                .unwrap_or_else(|| WatColor::from(Color::BLUE));
+        self.shadow_offset_x = parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0);
+        self.shadow_offset_y = parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0);
+        self.shadow_blur_radius =
+            parse_helpers::get_f32_prop(props, "shadow_blur_radius").unwrap_or(4.0);
+        self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) -> Rc<RefCell<SliderGizmo>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 
     pub fn set_on_value_changed<F>(&mut self, f: F)

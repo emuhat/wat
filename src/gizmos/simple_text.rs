@@ -46,16 +46,33 @@ impl SimpleTextGizmo {
         }
     }
 
+    fn new_empty() -> Self {
+        Self {
+            value: String::new(),
+            size: 16.0,
+            color: skia_safe::Color::BLACK,
+            align: 0.5,
+        }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &crate::base::Resources,
+    ) {
+        self.value = parse_helpers::get_string_prop(props, "value").unwrap_or_default();
+        self.size = parse_helpers::get_f32_prop(props, "size").unwrap_or(16.0);
+        self.color = parse_helpers::get_skia_color_prop(props, "color")
+            .unwrap_or(skia_safe::Color::BLACK);
+        self.align = parse_helpers::get_f32_prop(props, "align").unwrap_or(0.5);
+    }
+
     pub fn from_parsed(
         props: &HashMap<String, PropType>,
+        resources: &crate::base::Resources,
     ) -> Rc<RefCell<Self>> {
-        let color = parse_helpers::get_skia_color_prop(props, "color")
-            .unwrap_or(skia_safe::Color::BLACK);
-        Rc::new(RefCell::new(Self {
-            value: parse_helpers::get_string_prop(props, "value").unwrap_or_default(),
-            size: parse_helpers::get_f32_prop(props, "size").unwrap_or(16.0),
-            color,
-            align: parse_helpers::get_f32_prop(props, "align").unwrap_or(0.5),
-        }))
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

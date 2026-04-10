@@ -115,11 +115,32 @@ impl SwitcherGizmo {
         canvas.restore();
     }
 
-    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<SwitcherGizmo>> {
-        Rc::new(RefCell::new(Self {
-            draw_index: get_usize_prop(props, "draw_index").unwrap_or(0),
+    fn new_empty() -> Self {
+        Self {
+            draw_index: 0,
             active_switch: None,
-        }))
+        }
+    }
+
+    /// `draw_index` is a prop but `active_switch` is runtime state and is
+    /// preserved across `apply_props` calls. Note: this simple version does
+    /// NOT start a transition when `draw_index` changes — that's a Step B
+    /// enhancement. For Step A, we match the current behavior (direct write).
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &crate::base::Resources,
+    ) {
+        self.draw_index = get_usize_prop(props, "draw_index").unwrap_or(0);
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &crate::base::Resources,
+    ) -> Rc<RefCell<SwitcherGizmo>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 
     pub fn switch_to_index(&mut self, index: usize, immediate: bool) {

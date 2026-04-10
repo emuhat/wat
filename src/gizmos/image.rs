@@ -135,36 +135,44 @@ impl ImageGizmo {
         self.image = None;
     }
 
+    fn new_empty() -> Self {
+        Self {
+            image: None,
+            image_receiver: None,
+            target_width: 128.0,
+            target_height: 128.0,
+            shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
+            empty_stroke_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
+        }
+    }
+
+    /// Apply immutable prop fields. Preserves `image` and `image_receiver`
+    /// so in-flight loads survive reconciliation.
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) {
+        if let Some(rect) = parse_helpers::get_rect_prop(props) {
+            self.target_width = rect.width();
+            self.target_height = rect.height();
+        } else {
+            self.target_width = 128.0;
+            self.target_height = 128.0;
+        }
+        self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+        self.empty_stroke_color =
+            parse_helpers::get_color_prop(props, "empty_stroke_color", resources)
+                .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+    }
+
     pub fn from_parsed(
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) -> Rc<RefCell<ImageGizmo>> {
-        // TODO use ?
-        // let mut image: Option<skia_safe::Image> = None;
-        // if let Some(rect) = parse_helpers::get_rect_prop(props) {
-        //     image = load_and_scale_image("src/parachutes.png", rect.width(), rect.height());
-        // }
-
-        let mut target_width = 128.0;
-        let mut target_height = 128.0;
-        if let Some(rect) = parse_helpers::get_rect_prop(props) {
-            target_width = rect.width();
-            target_height = rect.height();
-        }
-
-        Rc::new(RefCell::new(ImageGizmo {
-            image: None, // loaded on demand
-            image_receiver: None,
-            target_width: target_width,
-            target_height: target_height,
-            shadow_color: parse_helpers::get_color_prop(props, "shadow_color", &resources)
-                .unwrap_or(WatColor::from(Color::from_argb(128, 0, 0, 0))),
-            empty_stroke_color: parse_helpers::get_color_prop(
-                props,
-                "empty_stroke_color",
-                &resources,
-            )
-            .unwrap_or(WatColor::from(Color::from_argb(128, 0, 0, 0))),
-        }))
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

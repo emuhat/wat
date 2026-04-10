@@ -78,19 +78,44 @@ impl RectGizmo {
         }
     }
 
-    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self {
-            color: parse_helpers::get_skia_color_prop(props, "color")
-                .unwrap_or(skia_safe::Color::from_argb(255, 200, 200, 200)),
-            corner_radius: parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(0.0),
-            border_color: parse_helpers::get_skia_color_prop(props, "border_color"),
-            border_width: parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0),
-            shadow_color: parse_helpers::get_skia_color_prop(props, "shadow_color"),
-            shadow_offset: (
-                parse_helpers::get_f32_prop(props, "shadow_x").unwrap_or(0.0),
-                parse_helpers::get_f32_prop(props, "shadow_y").unwrap_or(4.0),
-            ),
-            shadow_blur: parse_helpers::get_f32_prop(props, "shadow_blur").unwrap_or(8.0),
-        }))
+    fn new_empty() -> Self {
+        Self {
+            color: skia_safe::Color::from_argb(255, 200, 200, 200),
+            corner_radius: 0.0,
+            border_color: None,
+            border_width: 2.0,
+            shadow_color: None,
+            shadow_offset: (0.0, 4.0),
+            shadow_blur: 8.0,
+        }
+    }
+
+    /// Refresh immutable prop fields from a fresh `props` map. Rect has no
+    /// mutable runtime state, so this overwrites every field.
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &crate::base::Resources,
+    ) {
+        self.color = parse_helpers::get_skia_color_prop(props, "color")
+            .unwrap_or(skia_safe::Color::from_argb(255, 200, 200, 200));
+        self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(0.0);
+        self.border_color = parse_helpers::get_skia_color_prop(props, "border_color");
+        self.border_width = parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0);
+        self.shadow_color = parse_helpers::get_skia_color_prop(props, "shadow_color");
+        self.shadow_offset = (
+            parse_helpers::get_f32_prop(props, "shadow_x").unwrap_or(0.0),
+            parse_helpers::get_f32_prop(props, "shadow_y").unwrap_or(4.0),
+        );
+        self.shadow_blur = parse_helpers::get_f32_prop(props, "shadow_blur").unwrap_or(8.0);
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &crate::base::Resources,
+    ) -> Rc<RefCell<Self>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

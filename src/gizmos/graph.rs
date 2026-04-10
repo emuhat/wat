@@ -114,23 +114,44 @@ impl GraphGizmo {
         canvas.draw_path(&curve_path, &paint);
     }
 
-    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<Self>> {
+    fn new_empty() -> Self {
+        Self {
+            values: vec![],
+            line_color: skia_safe::Color::WHITE,
+            fill_color: None,
+            line_width: 2.0,
+            min: None,
+            max: None,
+            min_range: 30.0,
+        }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &crate::base::Resources,
+    ) {
         // Values come as a ValueList from Lua
-        let values = if let Some(PropType::ValueList(vlist)) = props.get("values") {
+        self.values = if let Some(PropType::ValueList(vlist)) = props.get("values") {
             vlist.iter().filter_map(|s| s.parse::<f32>().ok()).collect()
         } else {
             vec![]
         };
+        self.line_color = parse_helpers::get_skia_color_prop(props, "line_color")
+            .unwrap_or(skia_safe::Color::WHITE);
+        self.fill_color = parse_helpers::get_skia_color_prop(props, "fill_color");
+        self.line_width = parse_helpers::get_f32_prop(props, "line_width").unwrap_or(2.0);
+        self.min = parse_helpers::get_f32_prop(props, "min");
+        self.max = parse_helpers::get_f32_prop(props, "max");
+        self.min_range = parse_helpers::get_f32_prop(props, "min_range").unwrap_or(30.0);
+    }
 
-        Rc::new(RefCell::new(Self {
-            values,
-            line_color: parse_helpers::get_skia_color_prop(props, "line_color")
-                .unwrap_or(skia_safe::Color::WHITE),
-            fill_color: parse_helpers::get_skia_color_prop(props, "fill_color"),
-            line_width: parse_helpers::get_f32_prop(props, "line_width").unwrap_or(2.0),
-            min: parse_helpers::get_f32_prop(props, "min"),
-            max: parse_helpers::get_f32_prop(props, "max"),
-            min_range: parse_helpers::get_f32_prop(props, "min_range").unwrap_or(30.0),
-        }))
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &crate::base::Resources,
+    ) -> Rc<RefCell<Self>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

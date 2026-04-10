@@ -96,24 +96,43 @@ impl TabBarGizmo {
             .collect()
     }
 
-    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<Self>> {
-        // Parse tabs from a ValueList
-        let tabs = if let Some(PropType::ValueList(vlist)) = props.get("tabs") {
+    fn new_empty() -> Self {
+        Self {
+            tabs: vec![],
+            active: String::new(),
+            active_color: skia_safe::Color::from_argb(255, 80, 136, 220),
+            inactive_color: skia_safe::Color::from_argb(255, 230, 230, 235),
+            text_color: skia_safe::Color::WHITE,
+            corner_radius: 16.0,
+        }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &crate::base::Resources,
+    ) {
+        self.tabs = if let Some(PropType::ValueList(vlist)) = props.get("tabs") {
             vlist.clone()
         } else {
             vec![]
         };
+        self.active = parse_helpers::get_string_prop(props, "active").unwrap_or_default();
+        self.active_color = parse_helpers::get_skia_color_prop(props, "active_color")
+            .unwrap_or(skia_safe::Color::from_argb(255, 80, 136, 220));
+        self.inactive_color = parse_helpers::get_skia_color_prop(props, "inactive_color")
+            .unwrap_or(skia_safe::Color::from_argb(255, 230, 230, 235));
+        self.text_color = parse_helpers::get_skia_color_prop(props, "text_color")
+            .unwrap_or(skia_safe::Color::WHITE);
+        self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(16.0);
+    }
 
-        Rc::new(RefCell::new(Self {
-            tabs,
-            active: parse_helpers::get_string_prop(props, "active").unwrap_or_default(),
-            active_color: parse_helpers::get_skia_color_prop(props, "active_color")
-                .unwrap_or(skia_safe::Color::from_argb(255, 80, 136, 220)),
-            inactive_color: parse_helpers::get_skia_color_prop(props, "inactive_color")
-                .unwrap_or(skia_safe::Color::from_argb(255, 230, 230, 235)),
-            text_color: parse_helpers::get_skia_color_prop(props, "text_color")
-                .unwrap_or(skia_safe::Color::WHITE),
-            corner_radius: parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(16.0),
-        }))
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &crate::base::Resources,
+    ) -> Rc<RefCell<Self>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

@@ -93,9 +93,24 @@ impl FrameGizmo {
 }
 
 impl FrameGizmo {
-    pub fn from_parsed(props: &HashMap<String, PropType>) -> Rc<RefCell<FrameGizmo>> {
-        Rc::new(RefCell::new(Self {
-            alpha: parse_helpers::get_f32_prop(props, "alpha"),
-        }))
+    fn new_empty() -> Self {
+        Self { alpha: None }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &crate::base::Resources,
+    ) {
+        self.alpha = parse_helpers::get_f32_prop(props, "alpha");
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &crate::base::Resources,
+    ) -> Rc<RefCell<FrameGizmo>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

@@ -113,6 +113,35 @@ impl Gizmo {
         }
     }
 
+    /// Refresh immutable prop fields on an existing gizmo instance from a
+    /// fresh `props` map, preserving runtime state (button pressed, slider
+    /// position, list FSM, image receivers, etc.). This is the entry point
+    /// Step B's reconciliation will use; in Step A it is wired but not
+    /// called on the hot path.
+    pub fn apply_props(
+        &self,
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) {
+        match self {
+            Gizmo::Button(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Dummy(_) => {}
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
+                rc.borrow_mut().apply_props(props, resources)
+            }
+            Gizmo::Graph(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Image(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Label(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::LinearGradient(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::List(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Rect(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::SimpleText(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Slider(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Switcher(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::TabBar(rc) => rc.borrow_mut().apply_props(props, resources),
+        }
+    }
+
     pub fn make_gizmo(
         obj_type: &str,
         props_map: &HashMap<String, PropType>,
@@ -123,22 +152,22 @@ impl Gizmo {
             Gizmo::Dummy(Rc::new(RefCell::new(DummyGizmo {})))
         } else {
             match obj_type {
-                "frame_gizmo" => Gizmo::Frame(FrameGizmo::from_parsed(&props_map)),
-                "row_gizmo" => Gizmo::Row(FrameGizmo::from_parsed(&props_map)),
-                "column_gizmo" => Gizmo::Column(FrameGizmo::from_parsed(&props_map)),
+                "frame_gizmo" => Gizmo::Frame(FrameGizmo::from_parsed(&props_map, &resources)),
+                "row_gizmo" => Gizmo::Row(FrameGizmo::from_parsed(&props_map, &resources)),
+                "column_gizmo" => Gizmo::Column(FrameGizmo::from_parsed(&props_map, &resources)),
                 "image_gizmo" => Gizmo::Image(ImageGizmo::from_parsed(&props_map, &resources)),
                 "label_gizmo" => Gizmo::Label(LabelGizmo::from_parsed(&props_map, &resources)),
                 "list_gizmo" => Gizmo::List(ListGizmo::from_parsed(&props_map, &resources)),
                 "slider_gizmo" => Gizmo::Slider(SliderGizmo::from_parsed(&props_map, &resources)),
                 "button_gizmo" => Gizmo::Button(ButtonGizmo::from_parsed(&props_map, &resources)),
-                "switcher_gizmo" => Gizmo::Switcher(SwitcherGizmo::from_parsed(&props_map)),
+                "switcher_gizmo" => Gizmo::Switcher(SwitcherGizmo::from_parsed(&props_map, &resources)),
                 "linear_gradient_gizmo" => {
                     Gizmo::LinearGradient(LinearGradientGizmo::from_parsed(&props_map, &resources))
                 }
-                "graph_gizmo" => Gizmo::Graph(GraphGizmo::from_parsed(&props_map)),
-                "rect_gizmo" => Gizmo::Rect(RectGizmo::from_parsed(&props_map)),
-                "simple_text_gizmo" => Gizmo::SimpleText(SimpleTextGizmo::from_parsed(&props_map)),
-                "tab_bar_gizmo" => Gizmo::TabBar(TabBarGizmo::from_parsed(&props_map)),
+                "graph_gizmo" => Gizmo::Graph(GraphGizmo::from_parsed(&props_map, &resources)),
+                "rect_gizmo" => Gizmo::Rect(RectGizmo::from_parsed(&props_map, &resources)),
+                "simple_text_gizmo" => Gizmo::SimpleText(SimpleTextGizmo::from_parsed(&props_map, &resources)),
+                "tab_bar_gizmo" => Gizmo::TabBar(TabBarGizmo::from_parsed(&props_map, &resources)),
                 _ => panic!("unknown gizmo type: {}", obj_type),
             }
         };

@@ -60,17 +60,34 @@ impl LinearGradientGizmo {
         canvas.draw_rect(rect, &paint);
     }
 
+    fn new_empty() -> Self {
+        Self {
+            point0: None,
+            point1: None,
+            color0: WatColor::from(Color::from_argb(0, 0, 0, 0)),
+            color1: WatColor::from(Color::from_argb(0, 0, 0, 0)),
+        }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) {
+        self.point0 = parse_helpers::get_point_prop(props, "point0");
+        self.point1 = parse_helpers::get_point_prop(props, "point1");
+        self.color0 = parse_helpers::get_color_prop(props, "color0", resources)
+            .unwrap_or_else(|| WatColor::from(Color::from_argb(0, 0, 0, 0)));
+        self.color1 = parse_helpers::get_color_prop(props, "color1", resources)
+            .unwrap_or_else(|| WatColor::from(Color::from_argb(0, 0, 0, 0)));
+    }
+
     pub fn from_parsed(
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) -> Rc<RefCell<LinearGradientGizmo>> {
-        Rc::new(RefCell::new(LinearGradientGizmo {
-            point0: parse_helpers::get_point_prop(props, "point0"),
-            point1: parse_helpers::get_point_prop(props, "point1"),
-            color0: parse_helpers::get_color_prop(props, "color0", &resources)
-                .unwrap_or(WatColor::from(Color::from_argb(0, 0, 0, 0))),
-            color1: parse_helpers::get_color_prop(props, "color1", &resources)
-                .unwrap_or(WatColor::from(Color::from_argb(0, 0, 0, 0))),
-        }))
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

@@ -36,6 +36,12 @@ pub struct ButtonGizmo {
     shape: ButtonShape,
     on_pressed: Option<Box<dyn FnMut()>>,
     svg: Option<LoadedSvg>,
+    /// Icon path last used to load `svg`. Used by `apply_props` to skip
+    /// SVG reloads when the prop hasn't changed.
+    icon: Option<String>,
+    /// Rect last used to decode `svg` at its target dimensions. If a
+    /// subsequent `apply_props` sees a different rect, the SVG is reloaded.
+    last_icon_rect: Option<skia_safe::Rect>,
     transition: Option<Transition>,
     shadow_offset_x: f32,
     shadow_offset_y: f32,
@@ -45,63 +51,114 @@ pub struct ButtonGizmo {
 }
 
 impl ButtonGizmo {
-    pub fn from_parsed_with_rect(
+    fn new_empty() -> Self {
+        Self {
+            text: None,
+            text_color: WatColor::from(Color::BLACK),
+            text_size: 24.0,
+            font_index: None,
+            pressed: false,
+            active: false,
+            shadow: false,
+            active_color: None,
+            navline_color: None,
+            navline: false,
+            tint_color: WatColor::from(Color::WHITE),
+            shape: ButtonShape::RoundedRect,
+            on_pressed: None,
+            svg: None,
+            icon: None,
+            last_icon_rect: None,
+            transition: None,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_blur_radius: 4.0,
+            shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
+            pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
+        }
+    }
+
+    /// Apply immutable prop fields from a fresh props map. Preserved runtime
+    /// state: `pressed`, `transition`, `on_pressed`. SVG is lazily (re)loaded
+    /// only when `icon` or the Lua-declared rect changes.
+    pub fn apply_props(
+        &mut self,
         props: &HashMap<String, PropType>,
         resources: &Resources,
-        opt_rect: Option<skia_safe::Rect>,
-    ) -> Rc<RefCell<ButtonGizmo>> {
-        let mut svg: Option<LoadedSvg> = None;
-        if let Some(rect) = opt_rect {
-            if let Some(svgfile) = get_string_prop(props, "icon") {
-                let target_width = rect.width() as u32;
-                let target_height = rect.height() as u32;
-                let icon1 = LoadedSvg::from_file(&svgfile, target_width, target_height, 0.6);
-                if let Ok(icon) = icon1 {
-                    // println!("HTEFDF SVG");
-                    svg = Some(icon);
-                }
-            }
-        }
-
-        let shape = match get_string_prop(props, "shape").as_deref() {
+    ) {
+        self.text = get_string_prop(props, "text");
+        self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+        self.text_size = parse_helpers::get_f32_prop(props, "text_size").unwrap_or(24.0);
+        self.font_index = resources.index_from_font_key(get_string_prop(props, "font"));
+        self.navline = parse_helpers::get_bool_prop(props, "navline").unwrap_or(false);
+        self.active_color = parse_helpers::get_color_prop(props, "active_color", resources);
+        self.navline_color = parse_helpers::get_color_prop(props, "navline_color", resources);
+        self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+        self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
+        self.shadow_offset_x = parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0);
+        self.shadow_offset_y = parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0);
+        self.shadow_blur_radius =
+            parse_helpers::get_f32_prop(props, "shadow_blur_radius").unwrap_or(4.0);
+        self.shadow = parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false);
+        self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
+            .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
+        self.shape = match get_string_prop(props, "shape").as_deref() {
             Some("circle") => ButtonShape::Circle,
             _ => ButtonShape::RoundedRect,
         };
 
-        Rc::new(RefCell::new(ButtonGizmo {
-            text: get_string_prop(props, "text"),
-            text_color: parse_helpers::get_color_prop(props, "text_color", &resources)
-                .unwrap_or_else(|| WatColor::from(Color::BLACK)),
-            text_size: parse_helpers::get_f32_prop(props, "text_size").unwrap_or(24.0),
-            font_index: resources.index_from_font_key(get_string_prop(props, "font")),
-            navline: parse_helpers::get_bool_prop(props, "navline").unwrap_or(false),
-            active_color: parse_helpers::get_color_prop(props, "active_color", &resources),
-            navline_color: parse_helpers::get_color_prop(props, "navline_color", &resources),
-            tint_color: parse_helpers::get_color_prop(props, "tint_color", &resources)
-                .unwrap_or_else(|| WatColor::from(Color::WHITE)),
-            shadow_color: parse_helpers::get_color_prop(props, "shadow_color", &resources)
-                .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0))),
-            pressed: false,
-            active: parse_helpers::get_bool_prop(props, "active").unwrap_or(false),
-            shadow_offset_x: parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0),
-            shadow_offset_y: parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0),
-            shadow_blur_radius: parse_helpers::get_f32_prop(props, "shadow_blur_radius")
-                .unwrap_or(4.0),
-            shadow: parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false),
-            pressed_color: parse_helpers::get_color_prop(props, "pressed_color", &resources)
-                .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources)),
-            shape: shape,
-            on_pressed: None,
-            transition: None,
-            svg: svg,
-        }))
+        // SVG icon load — only when icon path or rect changes.
+        let new_icon = get_string_prop(props, "icon");
+        let new_rect = parse_helpers::get_rect_prop(props);
+        if new_icon != self.icon || new_rect != self.last_icon_rect {
+            self.icon = new_icon.clone();
+            self.last_icon_rect = new_rect;
+            self.svg = None;
+            if let (Some(rect), Some(svgfile)) = (new_rect, new_icon) {
+                let tw = rect.width() as u32;
+                let th = rect.height() as u32;
+                if let Ok(icon) = LoadedSvg::from_file(&svgfile, tw, th, 0.6) {
+                    self.svg = Some(icon);
+                }
+            }
+        }
     }
 
     pub fn from_parsed(
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) -> Rc<RefCell<ButtonGizmo>> {
-        Self::from_parsed_with_rect(&props, &resources, parse_helpers::get_rect_prop(props))
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
+    }
+
+    /// Variant used by callers (notably `ListGizmo`'s back button) that own
+    /// their button's rect externally rather than via a Lua `rect = {...}`
+    /// prop. After running normal `apply_props`, if the SVG didn't get loaded
+    /// via the props-rect path, retry using the explicit `opt_rect`.
+    pub fn from_parsed_with_rect(
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+        opt_rect: Option<skia_safe::Rect>,
+    ) -> Rc<RefCell<ButtonGizmo>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        if g.svg.is_none() {
+            if let (Some(rect), Some(svgfile)) = (opt_rect, get_string_prop(props, "icon")) {
+                let tw = rect.width() as u32;
+                let th = rect.height() as u32;
+                if let Ok(icon) = LoadedSvg::from_file(&svgfile, tw, th, 0.6) {
+                    g.svg = Some(icon);
+                    g.last_icon_rect = Some(rect);
+                }
+            }
+        }
+        Rc::new(RefCell::new(g))
     }
 
     fn draw_circle(

@@ -75,25 +75,37 @@ impl LabelGizmo {
         }
     }
 
+    fn new_empty() -> Self {
+        Self {
+            text: None,
+            text_color: WatColor::from(Color::BLACK),
+            font_index: None,
+            halign: HAlign::Left,
+        }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) {
+        self.text = get_string_prop(props, "text");
+        self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+        self.font_index = resources.index_from_font_key(get_string_prop(props, "font"));
+        self.halign = match get_string_prop(props, "halign").as_deref() {
+            Some("center") => HAlign::Center,
+            Some("right") => HAlign::Right,
+            _ => HAlign::Left,
+        };
+    }
+
     pub fn from_parsed(
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) -> Rc<RefCell<LabelGizmo>> {
-        Rc::new(RefCell::new(LabelGizmo {
-            text: get_string_prop(props, "text"),
-            text_color: parse_helpers::get_color_prop(props, "text_color", &resources)
-                .unwrap_or(WatColor::from(Color::BLACK)),
-            font_index: resources.index_from_font_key(get_string_prop(props, "font")),
-            halign: {
-                let prop = get_string_prop(props, "halign").unwrap_or("left".to_string());
-                if prop == "center" {
-                    HAlign::Center
-                } else if prop == "right" {
-                    HAlign::Right
-                } else {
-                    HAlign::Left
-                }
-            },
-        }))
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
     }
 }

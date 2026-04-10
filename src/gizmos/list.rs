@@ -384,19 +384,12 @@ impl ListGizmo {
         canvas.restore();
     }
 
-    pub fn from_parsed(
-        props: &HashMap<String, PropType>,
-        resources: &Resources,
-    ) -> Rc<RefCell<ListGizmo>> {
-        let list_gizmo = Rc::new(RefCell::new(ListGizmo {
-            text_color: parse_helpers::get_color_prop(props, "text_color", &resources)
-                .unwrap_or(WatColor::from(Color::BLACK)),
-            primary_font_index: resources
-                .index_from_font_key(get_string_prop(props, "primary_font")),
-            secondary_font_index: resources
-                .index_from_font_key(get_string_prop(props, "secondary_font")),
-            header_bg_color: parse_helpers::get_color_prop(props, "header_bg_color", &resources)
-                .unwrap_or(WatColor::from_name("action_secondary".to_string(), resources)),
+    fn new_empty() -> Self {
+        Self {
+            text_color: WatColor::from(Color::BLACK),
+            primary_font_index: None,
+            secondary_font_index: None,
+            header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
             grab_data: None,
             kinetic_data: None,
             state: ListState::Idle,
@@ -404,7 +397,35 @@ impl ListGizmo {
             header: None,
             back_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
-        }));
+        }
+    }
+
+    /// Apply immutable prop fields. Preserves all runtime state: scroll
+    /// stack, grab/kinetic data, FSM state, header, back button,
+    /// level_transition. Header/back-button creation is a one-shot that
+    /// lives in `from_parsed`.
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) {
+        self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+        self.primary_font_index =
+            resources.index_from_font_key(get_string_prop(props, "primary_font"));
+        self.secondary_font_index =
+            resources.index_from_font_key(get_string_prop(props, "secondary_font"));
+        self.header_bg_color = parse_helpers::get_color_prop(props, "header_bg_color", resources)
+            .unwrap_or_else(|| WatColor::from_name("action_secondary".to_string(), resources));
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) -> Rc<RefCell<ListGizmo>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        let list_gizmo = Rc::new(RefCell::new(g));
 
         // Optionally set up the header and back button
         if parse_helpers::get_bool_prop(props, "header").unwrap_or(false) {
