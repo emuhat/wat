@@ -37,7 +37,8 @@ impl RectGizmo {
                 rect.width(),
                 rect.height(),
             );
-            let shadow_rrect = RRect::new_rect_xy(shadow_rect, self.corner_radius, self.corner_radius);
+            let shadow_rrect =
+                RRect::new_rect_xy(shadow_rect, self.corner_radius, self.corner_radius);
             let mut shadow_paint = Paint::default();
             shadow_paint.set_anti_alias(true);
             shadow_paint.set_style(PaintStyle::Fill);
@@ -76,6 +77,41 @@ impl RectGizmo {
             }
             canvas.restore();
         }
+    }
+
+    /// Walk children for time-based state updates, like Frame does. Without
+    /// this, rects with interactive descendants (common: a `_wat_modal_root`
+    /// backdrop containing a content rect with buttons inside) never get
+    /// their children ticked, which freezes button press transitions,
+    /// list scroll physics, image polling, etc.
+    pub fn update(&self, nodevec: &Vec<WatNode>, myid: usize) {
+        let me = &nodevec[myid];
+        for cindex in &me.child_indices {
+            let cnode = &nodevec[*cindex];
+            cnode.gizmo_node.update(nodevec, *cindex);
+        }
+    }
+
+    /// Walk children for a grab target, like Frame does. Without this, rects
+    /// with children (common: an `opens=...` card with a column inside) never
+    /// propagate the grab into their content. Iterates in reverse so the
+    /// topmost (last-rendered) child wins overlap ties.
+    pub fn find_grab(
+        &mut self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        pt: skia_safe::Point,
+    ) -> Option<usize> {
+        let me = &nodevec[myid];
+        for child_idx in me.child_indices.iter().rev() {
+            let child = &nodevec[*child_idx];
+            if let Some(xf_point) = child.check_and_transform_point(pt) {
+                if let Some(grabbed) = child.gizmo_node.find_grab(nodevec, *child_idx, xf_point) {
+                    return Some(grabbed);
+                }
+            }
+        }
+        None
     }
 
     fn new_empty() -> Self {

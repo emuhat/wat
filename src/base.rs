@@ -3,6 +3,30 @@ use crate::parse_helpers::get_string_prop;
 use skia_safe::Font;
 use std::collections::HashMap;
 use std::fs;
+use std::sync::OnceLock;
+
+/// Process-wide cache of the default system typeface. `legacy_make_typeface`
+/// is expensive on Android (it goes through `FontMgr` which does a system
+/// font config lookup per call), and gizmos like `SimpleText`, `TabBar`,
+/// and `Button` were previously constructing it inside their `render` methods
+/// — once per text per frame. Caching it once shrinks their render cost by
+/// multiple orders of magnitude on mobile.
+pub fn default_bold_typeface() -> &'static skia_safe::Typeface {
+    static TYPEFACE: OnceLock<skia_safe::Typeface> = OnceLock::new();
+    TYPEFACE.get_or_init(|| {
+        let font_mgr = skia_safe::FontMgr::default();
+        font_mgr
+            .legacy_make_typeface(None, skia_safe::FontStyle::bold())
+            .expect("default typeface must be available")
+    })
+}
+
+/// Build a `Font` at the given size from the cached default typeface.
+/// `Font::from_typeface` is cheap — it just wraps the typeface with a size
+/// and other metrics.
+pub fn default_bold_font(size: f32) -> skia_safe::Font {
+    skia_safe::Font::from_typeface(default_bold_typeface(), size)
+}
 
 #[derive(Clone)]
 pub enum PropType {

@@ -361,18 +361,13 @@ impl ButtonGizmo {
         }
 
         // draw the text, centered in the button rect. If no font was declared
-        // via the `font` prop, fall back to the system default typeface (same
-        // approach as SimpleTextGizmo).
+        // via the `font` prop, fall back to the cached default typeface.
         if let Some(text) = &self.text {
             let owned_font: Option<skia_safe::Font>;
             let font_ref: &skia_safe::Font = if let Some(font_index) = self.font_index {
                 resources.get_font_from_index(font_index)
             } else {
-                let font_mgr = skia_safe::FontMgr::default();
-                let typeface = font_mgr
-                    .legacy_make_typeface(None, skia_safe::FontStyle::bold())
-                    .expect("default typeface");
-                owned_font = Some(skia_safe::Font::from_typeface(&typeface, self.text_size));
+                owned_font = Some(crate::base::default_bold_font(self.text_size));
                 owned_font.as_ref().unwrap()
             };
 
@@ -411,7 +406,6 @@ impl ButtonGizmo {
         let mut done = false;
         if let Some(transition) = &mut self.transition {
             transition.update();
-
             done = transition.done;
         }
 
@@ -420,7 +414,12 @@ impl ButtonGizmo {
         }
     }
 
-    pub fn ungrab(&mut self) {
+    /// Returns true if this release constituted a legitimate click — i.e.
+    /// the button was still in the pressed state at the moment of ungrab.
+    /// Returns false if the user moved off the button before releasing
+    /// (in which case `grab_moved_with_rect` had already cleared `pressed`).
+    pub fn ungrab(&mut self) -> bool {
+        let was_pressed = self.pressed;
         if self.pressed {
             if let Some(pressed_callback) = &mut self.on_pressed {
                 pressed_callback();
@@ -435,15 +434,25 @@ impl ButtonGizmo {
         };
 
         self.pressed = false;
+        was_pressed
     }
 
     pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
-        // println!("prssed");
         self.pressed = !self.pressed;
-
         self.transition = Some(Transition::new(true, PRESSED_ANIMATION_DURATION));
-
         Some(myid)
+    }
+
+    /// Cancel an in-progress grab without firing the click callback. Used
+    /// when an ambiguous touch gesture resolves into a scroll instead of a
+    /// tap — the press should roll back smoothly rather than snap.
+    pub fn cancel_grab(&mut self) {
+        if self.pressed {
+            self.transition = Some(Transition::new(false, PRESSED_ANIMATION_DURATION));
+        } else {
+            self.transition = None;
+        }
+        self.pressed = false;
     }
 
     pub fn grab_moved_with_rect(&mut self, rect: &skia_safe::Rect, pt: skia_safe::Point) {

@@ -72,19 +72,51 @@ impl Gizmo {
             Gizmo::Button(rc) => rc.borrow_mut().update(),
             Gizmo::List(rc) => rc.borrow_mut().update(nodevec, myid),
             Gizmo::Switcher(rc) => rc.borrow_mut().update(nodevec, myid),
-            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow_mut().update(nodevec, myid),
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
+                rc.borrow_mut().update(nodevec, myid)
+            }
             Gizmo::Image(rc) => rc.borrow_mut().update(nodevec, myid),
+            // Rect renders and hit-tests children, so it must tick them too.
+            Gizmo::Rect(rc) => rc.borrow().update(nodevec, myid),
             Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) | Gizmo::Slider(_) => {}
-            Gizmo::Graph(_) | Gizmo::Rect(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) => {}
+            Gizmo::Graph(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) => {}
         }
     }
 
-    pub fn ungrab(&self) {
+    /// Roll back a grab without firing its click / decision. Distinct from
+    /// `ungrab` in that nothing is emitted: no button callback, no list item
+    /// selection, no modal open/close. Used by hosts when an ambiguous
+    /// touch gesture turns out to be a scroll rather than a tap.
+    pub fn cancel_grab(&self) {
+        match self {
+            Gizmo::Button(rc) => rc.borrow_mut().cancel_grab(),
+            Gizmo::Slider(rc) => {
+                // Sliders track press state but have no cancel semantics
+                // beyond clearing it; their value stays where it is.
+                rc.borrow_mut().pressed = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns true if the released grab constituted a legitimate activation
+    /// (e.g. a button that was still in the pressed state at release time).
+    /// Returns false if the user moved off the grab target before releasing
+    /// and the gizmo should suppress its "clicked" behaviour.
+    pub fn ungrab(&self) -> bool {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().ungrab(),
-            Gizmo::List(rc) => ListGizmo::ungrab(rc.clone()),
-            Gizmo::Slider(rc) => rc.borrow_mut().ungrab(),
-            _ => {}
+            Gizmo::List(rc) => {
+                ListGizmo::ungrab(rc.clone());
+                true
+            }
+            Gizmo::Slider(rc) => {
+                rc.borrow_mut().ungrab();
+                true
+            }
+            // Containers and non-interactive gizmos — a grab that reached
+            // them via the opens/closes fallback always "fires" on release.
+            _ => true,
         }
     }
 
@@ -94,14 +126,32 @@ impl Gizmo {
         myid: usize,
         pt: skia_safe::Point,
     ) -> Option<usize> {
-        match self {
+        // First, let the gizmo itself try to find a grab target (which may
+        // recurse into children).
+        let by_gizmo = match self {
             Gizmo::Button(rc) => rc.borrow_mut().find_grab(myid),
             Gizmo::List(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Switcher(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
-            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
+                rc.borrow_mut().find_grab(nodevec, myid, pt)
+            }
+            Gizmo::Rect(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             _ => None,
+        };
+        if by_gizmo.is_some() {
+            return by_gizmo;
         }
+
+        // Fallback: if the gizmo had nothing to grab but this node is marked
+        // tappable via `opens` or `closes` on the WatNode itself, claim the
+        // grab here. This lets non-interactive container gizmos (Rect, Frame)
+        // act as modal triggers.
+        let node = &nodevec[myid];
+        if node.opens.is_some() || node.closes {
+            return Some(myid);
+        }
+        None
     }
 
     pub fn grab_moved(&self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {

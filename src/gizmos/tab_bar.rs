@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use skia_safe::{Canvas, Font, FontMgr, Paint, PaintStyle, RRect, Rect, TextBlob};
+use skia_safe::{Canvas, Paint, RRect, Rect, TextBlob};
 
 pub struct TabBarGizmo {
     pub tabs: Vec<String>,
@@ -34,12 +34,8 @@ impl TabBarGizmo {
         bg_paint.set_color(self.inactive_color);
         canvas.draw_rrect(bar_rrect, &bg_paint);
 
-        let font_mgr = FontMgr::default();
-        let typeface = font_mgr
-            .legacy_make_typeface(None, skia_safe::FontStyle::bold())
-            .unwrap();
         let font_size = (rect.height() * 0.4).min(20.0);
-        let font = Font::from_typeface(&typeface, font_size);
+        let font = crate::base::default_bold_font(font_size);
 
         let tab_count = self.tabs.len().max(1) as f32;
         let tab_width = rect.width() / tab_count;

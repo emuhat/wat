@@ -282,7 +282,6 @@ fn reconcile_node(
                 stolen.apply_props(&props_map, resources);
                 return Some(stolen);
             }
-            // Type mismatch: this old index is abandoned; keep popping.
         }
         None
     });
@@ -616,6 +615,10 @@ pub struct LuaEngine {
     compiled_func: LuaFunction,
     layout_path: String,
     current: Option<WatBundle>,
+    /// Root-to-leaf path of node indices identifying the currently-grabbed
+    /// leaf, if any. Used by `grab_moved` to transform global cursor points
+    /// into the grabbed leaf's local coordinate system.
+    grab_path: Vec<usize>,
 }
 
 impl LuaEngine {
@@ -634,6 +637,7 @@ impl LuaEngine {
             compiled_func,
             layout_path: path.to_string(),
             current: None,
+            grab_path: Vec::new(),
         })
     }
 
@@ -729,6 +733,112 @@ impl LuaEngine {
         self.current.as_mut()
     }
 
+    /// Advance time-based runtime state across the tree: button press
+    /// transitions, list FSMs, image receivers, switcher transitions, etc.
+    /// Cheap — no Lua calls, no reconciliation. Run this every frame.
+    pub fn tick(&self) {
+        if let Some(bundle) = &self.current {
+            if !bundle.nodevec.is_empty() {
+                bundle.nodevec[0]
+                    .gizmo_node
+                    .update(&bundle.nodevec, 0);
+            }
+        }
+    }
+
+    /// Begin a grab at the given global point. Walks the tree via each
+    /// gizmo's `find_grab` implementation (plus a fallback for nodes with
+    /// `opens`/`closes` set). Stores the grab path so `grab_moved` can
+    /// transform subsequent cursor points into the grabbed leaf's local
+    /// coordinate space. Returns true if a grab target was found.
+    pub fn start_grab(&mut self, point: skia_safe::Point) -> bool {
+        self.grab_path.clear();
+        let bundle = match &self.current {
+            Some(b) => b,
+            None => return false,
+        };
+        if bundle.nodevec.is_empty() {
+            return false;
+        }
+
+        // Root's find_grab recurses into children via the enum dispatch.
+        let grabbed_id = bundle.nodevec[0]
+            .gizmo_node
+            .find_grab(&bundle.nodevec, 0, point);
+
+        if let Some(grabbed) = grabbed_id {
+            // Walk up to the root, collecting ancestor indices.
+            let mut path = vec![grabbed];
+            let mut parent = bundle.nodevec[grabbed].parent_index;
+            while let Some(p) = parent {
+                path.push(p);
+                parent = bundle.nodevec[p].parent_index;
+            }
+            path.reverse();
+            // Only accept the grab if the path reaches the root (guards
+            // against dangling/orphaned nodes).
+            if !path.is_empty() && path[0] == 0 {
+                self.grab_path = path;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Update the current grab with a new global cursor point. Transforms
+    /// the point down the grab path into the grabbed leaf's local coords and
+    /// delegates to the leaf's `grab_moved`. No-op if there is no active grab.
+    pub fn grab_moved(&mut self, point: skia_safe::Point) {
+        if self.grab_path.is_empty() {
+            return;
+        }
+        let bundle = match &self.current {
+            Some(b) => b,
+            None => return,
+        };
+        let mut local_pt = point;
+        for &id in &self.grab_path {
+            let rect = &bundle.nodevec[id].rect;
+            local_pt = skia_safe::Point::new(local_pt.x - rect.left(), local_pt.y - rect.top());
+        }
+        if let Some(&grabbed_id) = self.grab_path.last() {
+            bundle.nodevec[grabbed_id]
+                .gizmo_node
+                .grab_moved(&bundle.nodevec, grabbed_id, local_pt);
+        }
+    }
+
+    /// Cancel the current grab without firing any decision. Used when an
+    /// ambiguous touch gesture becomes a scroll rather than a tap; the
+    /// grabbed gizmo gets its state rolled back (buttons fade out) and the
+    /// grab path is cleared. No-op if there is no active grab.
+    pub fn cancel_grab(&mut self) {
+        if let Some(&id) = self.grab_path.last() {
+            if let Some(bundle) = &self.current {
+                bundle.nodevec[id].gizmo_node.cancel_grab();
+            }
+        }
+        self.grab_path.clear();
+    }
+
+    /// End the current grab, firing the grabbed gizmo's `ungrab` (which may
+    /// invoke on_pressed callbacks, fade transitions, etc.). Returns
+    /// `(released_node_index, fired)` where `fired` indicates whether the
+    /// release constituted a legitimate activation — false means the user
+    /// moved off the grab target before releasing and the host should
+    /// suppress any decision (modal open/close, tab change, etc.).
+    pub fn release_grab(&mut self) -> Option<(usize, bool)> {
+        let grabbed = self.grab_path.last().copied();
+        self.grab_path.clear();
+        if let Some(id) = grabbed {
+            if let Some(bundle) = &self.current {
+                let fired = bundle.nodevec[id].gizmo_node.ungrab();
+                return Some((id, fired));
+            }
+        }
+        None
+    }
+
     /// Re-read and recompile the Lua file from disk (hot reload). Does not
     /// clear `current`; the next `execute` will reconcile the new tree
     /// against the current one, preserving state for any nodes whose scoped
@@ -788,6 +898,7 @@ impl LuaEngine {
             compiled_func,
             layout_path: "test.lua".to_string(),
             current: None,
+            grab_path: Vec::new(),
         })
     }
 }

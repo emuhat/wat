@@ -26,11 +26,7 @@ impl SimpleTextGizmo {
         }
 
         let rect = &nodevec[myid].rect;
-        let font_mgr = skia_safe::FontMgr::default();
-        let typeface = font_mgr
-            .legacy_make_typeface(None, skia_safe::FontStyle::bold())
-            .unwrap();
-        let font = skia_safe::Font::from_typeface(&typeface, self.size);
+        let font = crate::base::default_bold_font(self.size);
 
         let mut paint = skia_safe::Paint::default();
         paint.set_anti_alias(true);

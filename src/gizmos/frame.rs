@@ -72,7 +72,13 @@ impl FrameGizmo {
             return None;
         }
 
-        for child_node_index in &me.child_indices {
+        // Iterate children in REVERSE order so the last-rendered (topmost,
+        // visually on top) child is tested first. Children are rendered
+        // front-to-back in child_indices order, so the last child is
+        // rendered on top and should claim overlapping grabs before its
+        // older siblings. Without this, an overlay like the hoisted modal
+        // root gets bypassed by the main content underneath it.
+        for child_node_index in me.child_indices.iter().rev() {
             let child = &nodevec[*child_node_index];
 
             // Check and see if the point is in this child's rect
