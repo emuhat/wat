@@ -50,13 +50,16 @@ impl Gizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
+        if nodevec[myid].hidden {
+            return;
+        }
         match self {
             Gizmo::Button(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Dummy(_rc) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Graph(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Image(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
-            Gizmo::Label(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Label(rc) => rc.borrow_mut().render(nodevec, myid, canvas, resources),
             Gizmo::LinearGradient(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::List(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Rect(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
@@ -68,6 +71,9 @@ impl Gizmo {
     }
 
     pub fn update(&self, nodevec: &Vec<WatNode>, myid: usize) {
+        if nodevec[myid].hidden {
+            return;
+        }
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().update(),
             Gizmo::List(rc) => rc.borrow_mut().update(nodevec, myid),
@@ -126,6 +132,9 @@ impl Gizmo {
         myid: usize,
         pt: skia_safe::Point,
     ) -> Option<usize> {
+        if nodevec[myid].hidden {
+            return None;
+        }
         // First, let the gizmo itself try to find a grab target (which may
         // recurse into children).
         let by_gizmo = match self {

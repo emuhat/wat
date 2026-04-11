@@ -28,6 +28,7 @@ pub struct ButtonGizmo {
     pub font_index: Option<usize>,
     pub pressed: bool,
     pub active: bool,
+    pub enabled: bool,
     pub shadow: bool,
     pub active_color: Option<WatColor>,
     pub navline_color: Option<WatColor>,
@@ -59,6 +60,7 @@ impl ButtonGizmo {
             font_index: None,
             pressed: false,
             active: false,
+            enabled: true,
             shadow: false,
             active_color: None,
             navline_color: None,
@@ -99,6 +101,7 @@ impl ButtonGizmo {
         self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
         self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
+        self.enabled = parse_helpers::get_bool_prop(props, "enabled").unwrap_or(true);
         self.shadow_offset_x = parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0);
         self.shadow_offset_y = parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0);
         self.shadow_blur_radius =
@@ -135,6 +138,27 @@ impl ButtonGizmo {
         let mut g = Self::new_empty();
         g.apply_props(props, resources);
         Rc::new(RefCell::new(g))
+    }
+
+    /// Load (or reload) the icon SVG sized to `rect`. Used after layout for
+    /// buttons whose rect comes from flex rather than a Lua `rect = {...}` prop.
+    pub fn ensure_icon_loaded(&mut self, rect: skia_safe::Rect) {
+        let icon = match self.icon.clone() {
+            Some(i) => i,
+            None => return,
+        };
+        let tw = rect.width() as u32;
+        let th = rect.height() as u32;
+        if tw == 0 || th == 0 {
+            return;
+        }
+        if self.svg.is_some() && self.last_icon_rect == Some(rect) {
+            return;
+        }
+        if let Ok(svg) = LoadedSvg::from_file(&icon, tw, th, 0.6) {
+            self.svg = Some(svg);
+            self.last_icon_rect = Some(rect);
+        }
     }
 
     /// Variant used by callers (notably `ListGizmo`'s back button) that own
@@ -313,6 +337,10 @@ impl ButtonGizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
+        if !self.enabled {
+            canvas.save_layer_alpha(None, 102); // ~0.4
+        }
+
         match self.shape {
             ButtonShape::Circle => self.draw_circle(&rect, canvas, &resources),
             ButtonShape::RoundedRect => self.draw_rounded_rect(&rect, canvas, &resources),
@@ -386,6 +414,10 @@ impl ButtonGizmo {
                 canvas.restore();
             }
         }
+
+        if !self.enabled {
+            canvas.restore();
+        }
     }
 
     pub fn render(
@@ -438,9 +470,20 @@ impl ButtonGizmo {
     }
 
     pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
+        if !self.enabled {
+            return None;
+        }
         self.pressed = !self.pressed;
         self.transition = Some(Transition::new(true, PRESSED_ANIMATION_DURATION));
         Some(myid)
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.pressed = false;
+            self.transition = None;
+        }
     }
 
     /// Cancel an in-progress grab without firing the click callback. Used

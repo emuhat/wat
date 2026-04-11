@@ -7,7 +7,6 @@ use crate::helpers::velocity_tracker::VelocityTracker;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use crate::parse_helpers::get_string_prop;
-use rand::{distributions::Alphanumeric, Rng};
 use skia_safe::ClipOp;
 use skia_safe::Color;
 use skia_safe::Contains;
@@ -19,14 +18,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
-
-fn random_string(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect()
-}
 
 const KINETIC_DECAY: f32 = 0.97;
 const KINETIC_SCROLLING_THRESHOLD: f32 = 50.0;
@@ -115,7 +106,6 @@ impl DataSourceAndHandler {
 pub struct StackEntry {
     scroll_offset: f32,
     dsh: DataSourceAndHandler,
-    header_thing: String,
 }
 
 pub struct HeaderInfo {
@@ -260,9 +250,8 @@ impl ListGizmo {
                 }
             }
 
-            // Header text
             canvas.draw_str(
-                &format!("[{}] {}", stack_index, entry.header_thing),
+                data_source.header_text(),
                 Point::new(header_rect.x() + xoff, header_rect.y() + text_yoff),
                 &primary_font,
                 &paint,
@@ -458,7 +447,6 @@ impl ListGizmo {
             // Back button callback
             let list_gizmo_clone = list_gizmo.clone();
             bb.borrow_mut().set_on_pressed(move || {
-                println!("KLJHSDFJISDFJHKSDFJKLSDF PRESSED");
                 list_gizmo_clone.borrow_mut().pop_dsh();
             });
 
@@ -482,7 +470,6 @@ impl ListGizmo {
         self.stack = vec![StackEntry {
             scroll_offset: 0.0,
             dsh: dsh,
-            header_thing: random_string(10),
         }];
     }
 
@@ -742,21 +729,16 @@ impl ListGizmo {
     }
 
     fn push_dsh(&mut self, dsh: DataSourceAndHandler) {
-        println!("PUSH DSH!!!!");
-
         self.level_transition =
             LevelTransitionState::TransitioningIn(Transition::new(true, LEVEL_TRANSITION_TIME));
 
         self.stack.push(StackEntry {
             scroll_offset: 0.0,
             dsh: dsh,
-            header_thing: random_string(10),
         });
     }
 
     fn pop_dsh(&mut self) {
-        println!("POP DSH!!!!");
-
         // If there's only one data source don't pop it
         if self.stack.len() <= 1 {
             return;

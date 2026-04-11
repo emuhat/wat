@@ -1,3 +1,4 @@
+use crate::gizmo::Gizmo;
 use crate::node::{Direction, WatNode};
 
 /// Run layout on the node tree. Single recursive top-down pass:
@@ -7,6 +8,16 @@ pub fn compute_layout(nodevec: &mut Vec<WatNode>) {
         return;
     }
     layout_node(nodevec, 0);
+
+    // Post-layout: let icon-bearing buttons load their SVGs sized to the
+    // final laid-out rect. Buttons with a Lua `rect = {...}` prop already
+    // loaded during apply_props; this catches the flex case where the rect
+    // is only known after layout.
+    for node in nodevec.iter() {
+        if let Gizmo::Button(rc) = &node.gizmo_node {
+            rc.borrow_mut().ensure_icon_loaded(node.rect);
+        }
+    }
 }
 
 fn layout_node(nodevec: &mut Vec<WatNode>, idx: usize) {
@@ -41,13 +52,14 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
     };
 
     let container_rect = container.rect;
-    // Absolute children are skipped entirely by flex: no size contribution,
-    // no cursor advance, no rect assignment. Their rects are left as-is.
+    // Absolute and hidden children are skipped entirely by flex: no size
+    // contribution, no cursor advance, no rect assignment. Their rects are
+    // left as-is.
     let child_indices: Vec<usize> = container
         .child_indices
         .iter()
         .copied()
-        .filter(|&ci| !nodevec[ci].absolute)
+        .filter(|&ci| !nodevec[ci].absolute && !nodevec[ci].hidden)
         .collect();
 
     if child_indices.is_empty() {

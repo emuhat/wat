@@ -56,6 +56,9 @@ pub struct WatNode {
     /// Its own rect is preserved as-is; its descendants are still laid out.
     /// Used by the host engine to hoist modal overlays out of the flex flow.
     pub absolute: bool,
+    /// If true, this node and its subtree are skipped by flex layout, render,
+    /// hit-testing, and update ticks. Set from Lua via `hidden = true`.
+    pub hidden: bool,
 }
 
 impl WatNode {
@@ -100,6 +103,7 @@ impl WatNode {
             payload: None,
             closes: parse_helpers::get_bool_prop(props, "closes").unwrap_or(false),
             absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
+            hidden: parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false),
         }
     }
 

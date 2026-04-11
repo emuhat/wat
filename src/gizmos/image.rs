@@ -22,9 +22,35 @@ pub async fn load_and_scale_image(
     target_height: f32,
 ) -> Option<Image> {
     let raw_data = std::fs::read(Path::new(&source)).ok()?;
+    decode_and_scale(&raw_data, target_width, target_height)
+}
 
-    let skia_data = Data::new_copy(&raw_data);
-    let image = Image::from_encoded(skia_data)?;
+pub fn decode_and_scale(
+    raw_data: &[u8],
+    target_width: f32,
+    target_height: f32,
+) -> Option<Image> {
+    // Decode with the `image` crate so we handle any format it supports
+    // (png, jpeg, webp, gif, ...) without needing skia codec features.
+    let decoded = match image::load_from_memory(raw_data) {
+        Ok(i) => i.to_rgba8(),
+        Err(e) => {
+            println!("decode_and_scale: image decode failed: {e}");
+            return None;
+        }
+    };
+    let (w, h) = decoded.dimensions();
+    let pixels = decoded.into_raw();
+
+    let src_info = ImageInfo::new(
+        (w as i32, h as i32),
+        ColorType::RGBA8888,
+        AlphaType::Unpremul,
+        None,
+    );
+    let skia_data = Data::new_copy(&pixels);
+    let image =
+        skia_safe::images::raster_from_data(&src_info, skia_data, (w * 4) as usize)?;
 
     let target_info = ImageInfo::new(
         (target_width as i32, target_height as i32),
@@ -125,6 +151,19 @@ impl ImageGizmo {
         let height_clone = self.target_height;
         tokio::spawn(async move {
             if let Some(image) = load_and_scale_image(image_path, width_clone, height_clone).await {
+                let _ = tx.send(image);
+            }
+        });
+    }
+
+    pub fn load_image_bytes(&mut self, bytes: Vec<u8>) {
+        let (tx, rx) = oneshot::channel();
+        self.image_receiver = Some(rx);
+
+        let width_clone = self.target_width;
+        let height_clone = self.target_height;
+        tokio::spawn(async move {
+            if let Some(image) = decode_and_scale(&bytes, width_clone, height_clone) {
                 let _ = tx.send(image);
             }
         });
