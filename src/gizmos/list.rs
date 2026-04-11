@@ -34,7 +34,7 @@ pub trait ListDataTrait {
         start_index: usize,
         end_index: usize,
     );
-    fn item_height(&self) -> f32;
+    fn item_height(&self, index: usize) -> f32;
     fn header_text(&self) -> &str {
         "" // empty by default
     }
@@ -139,6 +139,64 @@ pub struct ListGizmo {
 }
 
 impl ListGizmo {
+    /// Total content height across all items.
+    /// TODO: prefix-sum cache if lists ever grow beyond ~a few thousand items.
+    fn content_height(ds: &dyn ListDataTrait) -> f32 {
+        (0..ds.len()).map(|i| ds.item_height(i)).sum()
+    }
+
+    /// Which item occupies content-space y `target_y` (where y=0 is the top
+    /// of item 0). Returns None if `target_y` is negative or past the end.
+    /// TODO: prefix-sum cache + binary search if lists ever grow beyond ~a few thousand items.
+    fn item_at_y(ds: &dyn ListDataTrait, target_y: f32) -> Option<usize> {
+        if target_y < 0.0 {
+            return None;
+        }
+        let mut acc = 0.0;
+        for i in 0..ds.len() {
+            let h = ds.item_height(i);
+            if target_y < acc + h {
+                return Some(i);
+            }
+            acc += h;
+        }
+        None
+    }
+
+    /// Returns (first_visible, last_visible_exclusive, y_of_first_visible).
+    /// The y is in content-space (relative to item 0's top). `scroll` is the
+    /// current scroll offset (<= 0 in this list model). `list_h` is the height
+    /// of the visible list rect.
+    /// TODO: prefix-sum cache + binary search if lists ever grow beyond ~a few thousand items.
+    fn visible_range(
+        ds: &dyn ListDataTrait,
+        scroll: f32,
+        list_h: f32,
+    ) -> (usize, usize, f32) {
+        let top_visible = -scroll;
+        let bottom_visible = top_visible + list_h;
+        let n = ds.len();
+        let mut first: Option<(usize, f32)> = None;
+        let mut last_plus_one = n;
+        let mut acc = 0.0;
+        for i in 0..n {
+            let h = ds.item_height(i);
+            let item_bottom = acc + h;
+            if first.is_none() && item_bottom > top_visible {
+                first = Some((i, acc));
+            }
+            if acc >= bottom_visible {
+                last_plus_one = i;
+                break;
+            }
+            acc += h;
+        }
+        match first {
+            Some((i, y)) => (i, last_plus_one, y),
+            None => (0, 0, 0.0), // nothing visible
+        }
+    }
+
     fn render_list(
         &self,
         stack_index: usize,
@@ -146,34 +204,31 @@ impl ListGizmo {
         resources: &Resources,
         rect: &skia_safe::Rect,
     ) {
-        // Default to a white background
         let mut debug_paint = Paint::default();
 
         let entry = &self.stack[stack_index];
         let data_source = &entry.dsh.data_source;
-        let item_height = data_source.item_height();
 
-        // Push the clipping rect and translation
         canvas.save();
         canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
         canvas.translate((rect.left(), rect.top()));
 
         let cur_scroll_offset = entry.scroll_offset;
-        let last_item_index: usize = data_source.len();
-        let num_visible_items = (rect.height() / item_height).ceil() as usize;
-        let first_visible_item =
-            ((-cur_scroll_offset / item_height).floor() as usize).clamp(0, last_item_index);
-        let last_visible_item =
-            (first_visible_item + num_visible_items + 1).clamp(0, last_item_index);
+        let (first_visible, last_visible, first_y) =
+            Self::visible_range(data_source.as_ref(), cur_scroll_offset, rect.height());
 
-        canvas.translate((0.0, cur_scroll_offset));
+        // Translate so the top of the first visible item sits where it should
+        // on screen: its content-space y (`first_y`) plus the scroll offset.
+        canvas.translate((0.0, cur_scroll_offset + first_y));
 
-        // First -- render all the backgrounds
-        for n in first_visible_item..last_visible_item {
-            let color_rect =
-                skia_safe::Rect::from_xywh(0.0, n as f32 * item_height, rect.width(), item_height);
+        // First — render all the backgrounds. Walk from first_visible,
+        // accumulating y starting at 0 (the pre-translate puts us at the top
+        // of the first visible item).
+        let mut bg_y = 0.0;
+        for n in first_visible..last_visible {
+            let h = data_source.item_height(n);
+            let color_rect = skia_safe::Rect::from_xywh(0.0, bg_y, rect.width(), h);
 
-            // Figure out the item background color (if any) based on list state
             if let Some(color) = match &self.state {
                 ListState::PreSelecting(state) => {
                     if state.index == n {
@@ -193,23 +248,23 @@ impl ListGizmo {
                 ListState::PostSelecting(state) => {
                     if state.index == n {
                         let alpha = state.transition.alpha();
-
                         Some(Color::from_argb(alpha, 0, 0, 255))
                     } else {
                         None
                     }
                 }
-
-                _ => None, // everything else stays the same
+                _ => None,
             } {
-                // Draw the rect if a color was provided
                 debug_paint.set_color(color);
                 canvas.draw_rect(color_rect, &debug_paint);
             }
+
+            bg_y += h;
         }
 
-        // Then -- render all the actual items
-        data_source.render(canvas, &resources, first_visible_item, last_visible_item);
+        // Then — render all the actual items. Data source owns its own
+        // per-item y accumulation, starting at 0 (top of first_visible).
+        data_source.render(canvas, &resources, first_visible, last_visible);
 
         canvas.restore();
     }
@@ -490,10 +545,9 @@ impl ListGizmo {
             0.0
         };
 
-        let item_height = self.stack.last().unwrap().dsh.data_source.item_height();
-
+        let data_source = &self.stack.last().unwrap().dsh.data_source;
         let rect = &nodevec[myid].rect;
-        let total_item_height = num_data_entries as f32 * item_height + header_height;
+        let total_item_height = Self::content_height(data_source.as_ref()) + header_height;
 
         // Skip all this is there's no scrolling needed
         if total_item_height < rect.height() {
@@ -789,8 +843,36 @@ impl ListGizmo {
                 return None;
             }
 
-            let item_height = last.dsh.data_source.item_height();
             let cur_scroll_offset = self.cur_scroll_offset();
+            let data_source = last.dsh.data_source.clone();
+
+            // Figure out which item (if any) the tap lands on. A tap in the
+            // whitespace past the last item returns None — no preselect, no
+            // grab, no scroll initiation.
+            let hit_item =
+                Self::item_at_y(data_source.as_ref(), pt.y - cur_scroll_offset);
+
+            // From Idle/PostSelecting, a tap that doesn't hit an item is a no-op.
+            // From KineticScrolling, any tap arrests the kinetic and switches to
+            // grab-scrolling regardless of hit-test.
+            let new_state = match &self.state {
+                ListState::Idle | ListState::PostSelecting(_) => {
+                    let Some(idx) = hit_item else {
+                        return None;
+                    };
+                    if !data_source.is_selectable(idx) {
+                        return None;
+                    }
+                    Some(ListState::PrePreSelecting(PrePreSelectingState {
+                        time: Instant::now(),
+                        index: idx,
+                    }))
+                }
+                ListState::KineticScrolling(_) => Some(ListState::GrabScrolling),
+                _ => {
+                    panic!("Invalid state at find_grab");
+                }
+            };
 
             self.grab_data = Some(GrabData {
                 grab_pt: pt,
@@ -798,33 +880,8 @@ impl ListGizmo {
                 initial_scroll_offset: cur_scroll_offset,
             });
 
-            if let Some(new_state) = match &self.state {
-                // We're starting from idle or a very recent post-select
-                ListState::Idle | ListState::PostSelecting(_) => {
-                    // Get the item index
-                    let selected_item = (((pt.y - self.cur_scroll_offset()) / item_height)
-                        as usize)
-                        .clamp(0, self.num_data_entries() - 1);
-
-                    if !last.dsh.data_source.is_selectable(selected_item) {
-                        None
-                    } else {
-                        // transition to preselecting
-                        Some(ListState::PrePreSelecting(PrePreSelectingState {
-                            time: Instant::now(),
-                            index: selected_item,
-                        }))
-                    }
-                }
-
-                // If we're kinetic scrolling, switch to grab scrolling
-                ListState::KineticScrolling(_) => Some(ListState::GrabScrolling),
-
-                _ => {
-                    panic!("Invalid state at find_grab");
-                }
-            } {
-                self.state = new_state; // Apply the new state if there is one
+            if let Some(new_state) = new_state {
+                self.state = new_state;
             }
 
             Some(myid)
