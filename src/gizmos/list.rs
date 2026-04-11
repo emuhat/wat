@@ -41,6 +41,11 @@ pub trait ListDataTrait {
     fn is_selectable(&self, _index: usize) -> bool {
         true
     }
+    /// Called by ListGizmo at the top of render with the available width,
+    /// giving the data source a chance to (re)measure wrapped text and
+    /// populate its internal layout cache. Default impl is a no-op for
+    /// uniform-height data sources.
+    fn ensure_layout(&self, _resources: &Resources, _width: f32) {}
 }
 
 struct GrabData {
@@ -208,6 +213,10 @@ impl ListGizmo {
 
         let entry = &self.stack[stack_index];
         let data_source = &entry.dsh.data_source;
+
+        // Give the data source a chance to rebuild its layout cache for the
+        // current width. Idempotent when up-to-date.
+        data_source.ensure_layout(resources, rect.width());
 
         canvas.save();
         canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
