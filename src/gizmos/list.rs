@@ -25,6 +25,13 @@ const SELECTION_TRANSITION_TIME: f32 = 0.2;
 const PRESELECTION_TRANSITION_TIME: f32 = 0.1;
 const LEVEL_TRANSITION_TIME: f32 = 0.25;
 
+const SCROLLBAR_WIDTH: f32 = 4.0;
+const SCROLLBAR_MARGIN: f32 = 3.0;
+const SCROLLBAR_MIN_HEIGHT: f32 = 24.0;
+const SCROLLBAR_HOLD_SECONDS: f32 = 0.4;
+const SCROLLBAR_FADE_SECONDS: f32 = 0.35;
+const SCROLLBAR_PEAK_ALPHA: f32 = 140.0;
+
 pub trait ListDataTrait {
     fn len(&self) -> usize;
     fn render(
@@ -141,6 +148,7 @@ pub struct ListGizmo {
     stack: Vec<StackEntry>,
     back_button: Option<BackButtonStuff>,
     level_transition: LevelTransitionState,
+    last_scroll_activity: Option<Instant>,
 }
 
 impl ListGizmo {
@@ -278,6 +286,51 @@ impl ListGizmo {
         canvas.restore();
     }
 
+    fn render_scrollbar(
+        &self,
+        stack_index: usize,
+        canvas: &skia_safe::canvas::Canvas,
+        rect: &skia_safe::Rect,
+    ) {
+        let alpha = match self.last_scroll_activity {
+            None => return,
+            Some(t) => {
+                let dt = t.elapsed().as_secs_f32();
+                if dt < SCROLLBAR_HOLD_SECONDS {
+                    SCROLLBAR_PEAK_ALPHA
+                } else if dt < SCROLLBAR_HOLD_SECONDS + SCROLLBAR_FADE_SECONDS {
+                    let f = (dt - SCROLLBAR_HOLD_SECONDS) / SCROLLBAR_FADE_SECONDS;
+                    SCROLLBAR_PEAK_ALPHA * (1.0 - f)
+                } else {
+                    return;
+                }
+            }
+        };
+
+        let entry = &self.stack[stack_index];
+        let data_source = &entry.dsh.data_source;
+        let total_h = Self::content_height(data_source.as_ref());
+        let list_h = rect.height();
+        if total_h <= list_h {
+            return;
+        }
+
+        let max_scroll = total_h - list_h;
+        let frac_pos = ((-entry.scroll_offset) / max_scroll).clamp(0.0, 1.0);
+        let frac_visible = (list_h / total_h).clamp(0.0, 1.0);
+
+        let bar_h = (list_h * frac_visible).max(SCROLLBAR_MIN_HEIGHT);
+        let bar_y = rect.top() + (list_h - bar_h) * frac_pos;
+        let bar_x = rect.right() - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH;
+
+        let bar_rect = Rect::from_xywh(bar_x, bar_y, SCROLLBAR_WIDTH, bar_h);
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(Color::from_argb(alpha.round() as u8, 0, 0, 0));
+        let radius = SCROLLBAR_WIDTH * 0.5;
+        canvas.draw_rrect(RRect::new_rect_xy(bar_rect, radius, radius), &paint);
+    }
+
     fn render_header(
         &self,
         stack_index: usize,
@@ -366,6 +419,7 @@ impl ListGizmo {
             // Not transitioning -- the normal state -- just draw the list at the top of the stack
             LevelTransitionState::NotTransitioning => {
                 self.render_list(self.stack.len() - 1, &canvas, &resources, &list_rect);
+                self.render_scrollbar(self.stack.len() - 1, &canvas, &list_rect);
 
                 if let Some(header) = &self.header {
                     self.render_header(self.stack.len() - 1, &header_rect, &canvas, &resources);
@@ -450,6 +504,7 @@ impl ListGizmo {
             header: None,
             back_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
+            last_scroll_activity: None,
         }
     }
 
@@ -565,7 +620,12 @@ impl ListGizmo {
 
         let max_scroll_height = total_item_height - rect.height();
         if let Some(new_scroll_offset) = new_scroll_offset {
-            self.cur_stack_mut().scroll_offset = new_scroll_offset.clamp(-max_scroll_height, 0.0);
+            let clamped = new_scroll_offset.clamp(-max_scroll_height, 0.0);
+            let prev = self.cur_scroll_offset();
+            if (clamped - prev).abs() > 0.01 {
+                self.last_scroll_activity = Some(Instant::now());
+            }
+            self.cur_stack_mut().scroll_offset = clamped;
         }
 
         let cur_scroll_offset = self.cur_scroll_offset();
