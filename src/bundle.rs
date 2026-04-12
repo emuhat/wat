@@ -41,6 +41,11 @@ impl WatBundle {
             .position(|n| n.id.as_deref() == Some(target_id))
     }
 
+    pub fn set_hidden(&mut self, index: usize, hidden: bool) {
+        self.nodevec[index].set_hidden(hidden);
+        crate::layout::compute_layout(&mut self.nodevec);
+    }
+
     pub fn child_for_id(
         &self,
         parent_index: usize,

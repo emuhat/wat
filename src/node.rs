@@ -132,6 +132,10 @@ impl WatNode {
         }
     }
 
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
     pub fn debug_name(&self) -> String {
         self.id.clone().unwrap_or("<dunno>".to_string())
     }

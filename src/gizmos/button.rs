@@ -29,6 +29,7 @@ pub struct ButtonGizmo {
     pub pressed: bool,
     pub active: bool,
     pub enabled: bool,
+    pub visible: bool,
     pub shadow: bool,
     pub active_color: Option<WatColor>,
     pub navline_color: Option<WatColor>,
@@ -61,6 +62,7 @@ impl ButtonGizmo {
             pressed: false,
             active: false,
             enabled: true,
+            visible: true,
             shadow: false,
             active_color: None,
             navline_color: None,
@@ -102,6 +104,7 @@ impl ButtonGizmo {
             .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
         self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
         self.enabled = parse_helpers::get_bool_prop(props, "enabled").unwrap_or(true);
+        self.visible = parse_helpers::get_bool_prop(props, "visible").unwrap_or(true);
         self.shadow_offset_x = parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0);
         self.shadow_offset_y = parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0);
         self.shadow_blur_radius =
@@ -337,6 +340,9 @@ impl ButtonGizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
+        if !self.visible {
+            return;
+        }
         if !self.enabled {
             canvas.save_layer_alpha(None, 102); // ~0.4
         }
@@ -470,7 +476,7 @@ impl ButtonGizmo {
     }
 
     pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
-        if !self.enabled {
+        if !self.visible || !self.enabled {
             return None;
         }
         self.pressed = !self.pressed;
@@ -481,6 +487,14 @@ impl ButtonGizmo {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            self.pressed = false;
+            self.transition = None;
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        if !visible {
             self.pressed = false;
             self.transition = None;
         }
