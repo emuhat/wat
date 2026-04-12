@@ -95,26 +95,32 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
                 };
                 ChildInfo {
                     fixed_main: Some(fixed),
+                    cross: None,
                     flex: 0.0,
                     min_main: 0.0,
                 }
             } else {
-                let (fixed_main, flex, min_main) = match &child.flex_props {
+                let (fixed_main, cross, flex, min_main) = match &child.flex_props {
                     Some(fp) => {
                         let fixed = match direction {
                             Direction::Row => fp.width,
                             Direction::Column => fp.height,
                         };
+                        let cross = match direction {
+                            Direction::Row => fp.height,
+                            Direction::Column => fp.width,
+                        };
                         let min = match direction {
                             Direction::Row => fp.min_width.unwrap_or(0.0),
                             Direction::Column => fp.min_height.unwrap_or(0.0),
                         };
-                        (fixed, fp.flex, min)
+                        (fixed, cross, fp.flex, min)
                     }
-                    None => (None, 1.0, 0.0),
+                    None => (None, None, 1.0, 0.0),
                 };
                 ChildInfo {
                     fixed_main,
+                    cross,
                     flex: if fixed_main.is_some() { 0.0 } else { flex },
                     min_main,
                 }
@@ -182,13 +188,21 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
         }
 
         let child_main = sizes[i];
+        // Cross-axis size: default to filling the available cross inner
+        // dimension. If the child specified an explicit cross size (height
+        // in a row, width in a column), respect it and center the child
+        // on the cross axis within the available space.
         let rect = match direction {
-            Direction::Row => skia_safe::Rect::from_xywh(
-                padding + cursor, padding, child_main, inner_h,
-            ),
-            Direction::Column => skia_safe::Rect::from_xywh(
-                padding, padding + cursor, inner_w, child_main,
-            ),
+            Direction::Row => {
+                let cross = child_info[i].cross.unwrap_or(inner_h);
+                let y_off = padding + ((inner_h - cross) * 0.5).max(0.0);
+                skia_safe::Rect::from_xywh(padding + cursor, y_off, child_main, cross)
+            }
+            Direction::Column => {
+                let cross = child_info[i].cross.unwrap_or(inner_w);
+                let x_off = padding + ((inner_w - cross) * 0.5).max(0.0);
+                skia_safe::Rect::from_xywh(x_off, padding + cursor, cross, child_main)
+            }
         };
 
         nodevec[child_idx].rect = rect;
@@ -198,6 +212,7 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
 
 struct ChildInfo {
     fixed_main: Option<f32>,
+    cross: Option<f32>,
     flex: f32,
     min_main: f32,
 }
