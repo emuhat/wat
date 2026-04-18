@@ -500,6 +500,27 @@ impl ButtonGizmo {
         }
     }
 
+    /// Swap the button's icon at runtime. Reloads the SVG eagerly using
+    /// the rect cached during the last prop apply, so the new icon
+    /// appears on the next render.
+    pub fn set_icon(&mut self, icon: &str) {
+        let new_icon = Some(icon.to_string());
+        if self.icon == new_icon {
+            return;
+        }
+        self.icon = new_icon.clone();
+        self.svg = None;
+        if let (Some(rect), Some(svgfile)) = (self.last_icon_rect, new_icon) {
+            let tw = rect.width() as u32;
+            let th = rect.height() as u32;
+            if tw > 0 && th > 0 {
+                if let Ok(svg) = LoadedSvg::from_file(&svgfile, tw, th, 0.6) {
+                    self.svg = Some(svg);
+                }
+            }
+        }
+    }
+
     /// Cancel an in-progress grab without firing the click callback. Used
     /// when an ambiguous touch gesture resolves into a scroll instead of a
     /// tap — the press should roll back smoothly rather than snap.
