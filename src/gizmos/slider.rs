@@ -92,7 +92,7 @@ impl SliderGizmo {
         stroke_paint.set_stroke_width(2.0);
         canvas.draw_rrect(rrect, &stroke_paint);
 
-        let xoff = rect.width() * self.slider_pos;
+        let xoff = rect.width() * self.slider_pos.clamp(0.0, 1.0);
 
         self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), 15.0);
     }
