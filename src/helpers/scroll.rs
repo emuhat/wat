@@ -115,20 +115,19 @@ impl ScrollController {
 
     /// Press / grab-start. `pt` is in content space (same space used by the
     /// caller's hit test). `hit` is the caller's hit-test result: `Some(idx)`
-    /// if the tap landed on a selectable item, `None` otherwise. Returns
-    /// `true` if the press should be claimed.
+    /// if the tap landed on a selectable item, `None` otherwise. Always
+    /// claims the press — whitespace taps enter `GrabScrolling` so a drag
+    /// still scrolls the content.
     pub fn press(&mut self, pt: Point, hit: Option<usize>, initial_scroll_offset: f32) -> bool {
         let new_state = match &self.state {
-            State::Idle | State::PostSelecting(_) => {
-                let Some(idx) = hit else {
-                    return false;
-                };
-                Some(State::PrePreSelecting(PrePreSelectingState {
+            State::Idle | State::PostSelecting(_) => match hit {
+                Some(idx) => State::PrePreSelecting(PrePreSelectingState {
                     time: Instant::now(),
                     index: idx,
-                }))
-            }
-            State::KineticScrolling(_) => Some(State::GrabScrolling),
+                }),
+                None => State::GrabScrolling,
+            },
+            State::KineticScrolling(_) => State::GrabScrolling,
             _ => panic!("ScrollController::press called in unexpected state"),
         };
 
@@ -137,10 +136,7 @@ impl ScrollController {
             velocity_tracker: VelocityTracker::new(),
             initial_scroll_offset,
         });
-
-        if let Some(s) = new_state {
-            self.state = s;
-        }
+        self.state = new_state;
         true
     }
 

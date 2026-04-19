@@ -8,6 +8,7 @@ use crate::gizmos::button::ButtonGizmo;
 use crate::gizmos::dummy::DummyGizmo;
 use crate::gizmos::frame::FrameGizmo;
 use crate::gizmos::graph::GraphGizmo;
+use crate::gizmos::grid::GridGizmo;
 use crate::gizmos::icon::IconGizmo;
 use crate::gizmos::image::ImageGizmo;
 use crate::gizmos::label::LabelGizmo;
@@ -30,6 +31,7 @@ pub enum Gizmo {
     Dummy(Rc<RefCell<DummyGizmo>>),
     Frame(Rc<RefCell<FrameGizmo>>),
     Graph(Rc<RefCell<GraphGizmo>>),
+    Grid(Rc<RefCell<GridGizmo>>),
     Row(Rc<RefCell<FrameGizmo>>),
     Column(Rc<RefCell<FrameGizmo>>),
     Icon(Rc<RefCell<IconGizmo>>),
@@ -60,6 +62,7 @@ impl Gizmo {
             Gizmo::Dummy(_rc) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Graph(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Grid(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Icon(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Image(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Label(rc) => rc.borrow_mut().render(nodevec, myid, canvas, resources),
@@ -80,6 +83,7 @@ impl Gizmo {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().update(),
             Gizmo::List(rc) => rc.borrow_mut().update(nodevec, myid),
+            Gizmo::Grid(rc) => rc.borrow_mut().update(nodevec, myid),
             Gizmo::Switcher(rc) => rc.borrow_mut().update(nodevec, myid),
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
                 rc.borrow_mut().update(nodevec, myid)
@@ -119,6 +123,10 @@ impl Gizmo {
                 ListGizmo::ungrab(rc.clone());
                 true
             }
+            Gizmo::Grid(rc) => {
+                rc.borrow_mut().ungrab();
+                true
+            }
             Gizmo::Slider(rc) => {
                 rc.borrow_mut().ungrab();
                 true
@@ -147,6 +155,7 @@ impl Gizmo {
         let by_gizmo = match self {
             Gizmo::Button(rc) => rc.borrow_mut().find_grab(myid),
             Gizmo::List(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
+            Gizmo::Grid(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Switcher(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
@@ -174,6 +183,7 @@ impl Gizmo {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::List(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
+            Gizmo::Grid(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             _ => {}
         }
@@ -190,6 +200,7 @@ impl Gizmo {
             Gizmo::Row(_) => "row_gizmo",
             Gizmo::Column(_) => "column_gizmo",
             Gizmo::Graph(_) => "graph_gizmo",
+            Gizmo::Grid(_) => "grid_gizmo",
             Gizmo::Icon(_) => "icon_gizmo",
             Gizmo::Image(_) => "image_gizmo",
             Gizmo::Label(_) => "label_gizmo",
@@ -218,6 +229,7 @@ impl Gizmo {
                 rc.borrow_mut().apply_props(props, resources)
             }
             Gizmo::Graph(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Grid(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Icon(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Image(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Label(rc) => rc.borrow_mut().apply_props(props, resources),
@@ -254,6 +266,7 @@ impl Gizmo {
                     Gizmo::LinearGradient(LinearGradientGizmo::from_parsed(&props_map, &resources))
                 }
                 "graph_gizmo" => Gizmo::Graph(GraphGizmo::from_parsed(&props_map, &resources)),
+                "grid_gizmo" => Gizmo::Grid(GridGizmo::from_parsed(&props_map, &resources)),
                 "icon_gizmo" => Gizmo::Icon(IconGizmo::from_parsed(&props_map, &resources)),
                 "rect_gizmo" => Gizmo::Rect(RectGizmo::from_parsed(&props_map, &resources)),
                 "simple_text_gizmo" => Gizmo::SimpleText(SimpleTextGizmo::from_parsed(&props_map, &resources)),
@@ -270,6 +283,14 @@ impl Gizmo {
             Ok(rc.clone())
         } else {
             Err(anyhow!("Not a Gizmo::List!"))
+        }
+    }
+
+    pub fn as_grid(&self) -> std::result::Result<Rc<RefCell<GridGizmo>>, anyhow::Error> {
+        if let Gizmo::Grid(rc) = self {
+            Ok(rc.clone())
+        } else {
+            Err(anyhow!("Not a Gizmo::Grid!"))
         }
     }
 

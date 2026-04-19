@@ -1,0 +1,350 @@
+use crate::base::PropType;
+use crate::base::Resources;
+use crate::helpers::scroll::{self, ScrollController, SelectionVisual};
+use crate::node::WatNode;
+use crate::parse_helpers;
+use skia_safe::{ClipOp, Point, Rect};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Data source for a grid. Renders one cell at a time; the gizmo owns the
+/// cell rects and hands them to the data source.
+pub trait GridDataTrait {
+    fn len(&self) -> usize;
+
+    /// Render the cell at `index` into `rect` (in the canvas' current
+    /// translated coord space — caller has already positioned `rect` for
+    /// the cell, no extra translate needed).
+    ///
+    /// `selection_alpha` goes 0 → 255 → 0 through the press → select →
+    /// release cycle (same timing as `ListGizmo`'s row-tint animation).
+    /// Data sources can use it to blend their cell's colors with a
+    /// highlighted variant; `0` means unselected.
+    fn render_cell(
+        &self,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+        index: usize,
+        rect: &Rect,
+        selection_alpha: u8,
+    );
+
+    fn is_selectable(&self, _index: usize) -> bool {
+        true
+    }
+
+    /// Optional hook if the data source wants to precompute anything based
+    /// on the current grid rect. Called once per render.
+    fn ensure_layout(&self, _resources: &Resources, _rect: &Rect) {}
+}
+
+pub struct GridGizmo {
+    cell_width: f32,
+    cell_height: f32,
+    cell_gap_x: f32,
+    cell_gap_y: f32,
+    padding: f32,
+    /// When `Some(N)`, lock column count to N and derive cell width from the
+    /// available inner width (ignoring `cell_width`). When `None`, the column
+    /// count is derived from `cell_width`.
+    forced_columns: Option<usize>,
+    scroll: ScrollController,
+    scroll_offset: f32,
+    data_source: Option<Rc<dyn GridDataTrait>>,
+    on_selected: Option<Box<dyn FnMut(usize)>>,
+}
+
+impl GridGizmo {
+    fn new_empty() -> Self {
+        Self {
+            cell_width: 100.0,
+            cell_height: 100.0,
+            cell_gap_x: 10.0,
+            cell_gap_y: 10.0,
+            padding: 10.0,
+            forced_columns: None,
+            scroll: ScrollController::new(),
+            scroll_offset: 0.0,
+            data_source: None,
+            on_selected: None,
+        }
+    }
+
+    pub fn apply_props(
+        &mut self,
+        props: &HashMap<String, PropType>,
+        _resources: &Resources,
+    ) {
+        self.cell_width = parse_helpers::get_f32_prop(props, "cell_width").unwrap_or(100.0);
+        self.cell_height = parse_helpers::get_f32_prop(props, "cell_height").unwrap_or(100.0);
+        // `cell_gap` sets both axes; `cell_gap_x`/`cell_gap_y` override per-axis.
+        let gap = parse_helpers::get_f32_prop(props, "cell_gap").unwrap_or(10.0);
+        self.cell_gap_x = parse_helpers::get_f32_prop(props, "cell_gap_x").unwrap_or(gap);
+        self.cell_gap_y = parse_helpers::get_f32_prop(props, "cell_gap_y").unwrap_or(gap);
+        self.padding = parse_helpers::get_f32_prop(props, "padding").unwrap_or(10.0);
+        self.forced_columns = parse_helpers::get_usize_prop(props, "columns").filter(|n| *n > 0);
+    }
+
+    pub fn from_parsed(
+        props: &HashMap<String, PropType>,
+        resources: &Resources,
+    ) -> Rc<RefCell<GridGizmo>> {
+        let mut g = Self::new_empty();
+        g.apply_props(props, resources);
+        Rc::new(RefCell::new(g))
+    }
+
+    pub fn set_data_source(&mut self, ds: Rc<dyn GridDataTrait>) {
+        self.scroll.reset();
+        self.scroll_offset = 0.0;
+        self.data_source = Some(ds);
+    }
+
+    pub fn set_on_selected<F>(&mut self, f: F)
+    where
+        F: FnMut(usize) + 'static,
+    {
+        self.on_selected = Some(Box::new(f));
+    }
+
+    /// Number of columns that fit in the grid's inner width (or the forced
+    /// value when `columns` was set).
+    fn columns(&self, rect: &Rect) -> usize {
+        if let Some(cols) = self.forced_columns {
+            return cols;
+        }
+        let inner_w = (rect.width() - 2.0 * self.padding).max(0.0);
+        let stride = self.cell_width + self.cell_gap_x;
+        if stride <= 0.0 {
+            return 1;
+        }
+        ((inner_w + self.cell_gap_x) / stride).floor().max(1.0) as usize
+    }
+
+    /// Effective cell width. Normally the configured `cell_width`; when the
+    /// caller forced a column count, it's derived from available width so
+    /// the cells fill the row.
+    fn effective_cell_width(&self, rect: &Rect) -> f32 {
+        match self.forced_columns {
+            Some(cols) if cols > 0 => {
+                let inner_w = (rect.width() - 2.0 * self.padding).max(0.0);
+                let total_gap = cols.saturating_sub(1) as f32 * self.cell_gap_x;
+                ((inner_w - total_gap) / cols as f32).max(0.0)
+            }
+            _ => self.cell_width,
+        }
+    }
+
+    fn rows(&self, rect: &Rect) -> usize {
+        let n = self.data_source.as_ref().map(|d| d.len()).unwrap_or(0);
+        if n == 0 {
+            return 0;
+        }
+        let c = self.columns(rect);
+        (n + c - 1) / c
+    }
+
+    /// Total content height including top + bottom padding.
+    fn content_height(&self, rect: &Rect) -> f32 {
+        let r = self.rows(rect);
+        if r == 0 {
+            return 0.0;
+        }
+        2.0 * self.padding + r as f32 * self.cell_height + (r as f32 - 1.0) * self.cell_gap_y
+    }
+
+    /// Horizontal x-offset that centers the grid of cells within the inner
+    /// width. If `inner_w` leaves slack after N columns, split it evenly
+    /// left/right so the grid reads as centered.
+    fn x_start(&self, rect: &Rect, cols: usize, cell_w: f32) -> f32 {
+        let inner_w = rect.width() - 2.0 * self.padding;
+        let used = cols as f32 * cell_w + (cols as f32 - 1.0).max(0.0) * self.cell_gap_x;
+        let slack = (inner_w - used).max(0.0);
+        self.padding + slack * 0.5
+    }
+
+    /// Cell rect in CONTENT space (y=0 is the top of content, before scroll).
+    fn cell_rect(&self, rect: &Rect, index: usize) -> Rect {
+        let cols = self.columns(rect);
+        let cell_w = self.effective_cell_width(rect);
+        let row = index / cols;
+        let col = index % cols;
+        let x_start = self.x_start(rect, cols, cell_w);
+        let x = x_start + col as f32 * (cell_w + self.cell_gap_x);
+        let y = self.padding + row as f32 * (self.cell_height + self.cell_gap_y);
+        Rect::from_xywh(x, y, cell_w, self.cell_height)
+    }
+
+    /// Hit test a point in CONTENT space. Returns the cell index if the
+    /// point falls inside a cell's rect (not in the inter-cell gap).
+    fn cell_at(&self, rect: &Rect, pt: Point) -> Option<usize> {
+        let ds = self.data_source.as_ref()?;
+        let n = ds.len();
+        if n == 0 {
+            return None;
+        }
+        let cols = self.columns(rect);
+        let cell_w = self.effective_cell_width(rect);
+        let x_start = self.x_start(rect, cols, cell_w);
+        let col_stride = cell_w + self.cell_gap_x;
+        let row_stride = self.cell_height + self.cell_gap_y;
+
+        let dx = pt.x - x_start;
+        let dy = pt.y - self.padding;
+        if dx < 0.0 || dy < 0.0 {
+            return None;
+        }
+        // Must land on a cell, not on the inter-cell gap.
+        let col_f = dx / col_stride;
+        let row_f = dy / row_stride;
+        let col = col_f.floor() as usize;
+        let row = row_f.floor() as usize;
+        if col >= cols {
+            return None;
+        }
+        let local_x = dx - col as f32 * col_stride;
+        let local_y = dy - row as f32 * row_stride;
+        if local_x > cell_w || local_y > self.cell_height {
+            return None;
+        }
+        let idx = row * cols + col;
+        if idx >= n {
+            return None;
+        }
+        Some(idx)
+    }
+
+    /// Returns (first_row, last_row_exclusive) based on current scroll.
+    fn visible_rows(&self, rect: &Rect) -> (usize, usize) {
+        let total_rows = self.rows(rect);
+        if total_rows == 0 {
+            return (0, 0);
+        }
+        let top_c = -self.scroll_offset;
+        let bot_c = top_c + rect.height();
+        let row_stride = self.cell_height + self.cell_gap_y;
+        if row_stride <= 0.0 {
+            return (0, total_rows);
+        }
+        let first_f = ((top_c - self.padding) / row_stride).floor();
+        let last_f = ((bot_c - self.padding) / row_stride).floor();
+        let first = first_f.max(0.0) as usize;
+        let last = ((last_f.max(0.0) as usize) + 1).min(total_rows);
+        (first.min(total_rows), last)
+    }
+
+    pub fn render(
+        &self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        let rect = &nodevec[myid].rect;
+        nodevec[myid].render_bg(canvas, resources);
+
+        let Some(ds) = self.data_source.as_ref() else {
+            return;
+        };
+        ds.ensure_layout(resources, rect);
+
+        canvas.save();
+        canvas.clip_rect(rect, ClipOp::Intersect, true);
+        canvas.translate((rect.left(), rect.top()));
+
+        // Now in rect-local space. Apply scroll.
+        canvas.translate((0.0, self.scroll_offset));
+
+        let selection = self.scroll.selection_visual();
+        let cols = self.columns(rect);
+        let (first_row, last_row) = self.visible_rows(rect);
+        let n = ds.len();
+
+        for row in first_row..last_row {
+            for col in 0..cols {
+                let idx = row * cols + col;
+                if idx >= n {
+                    break;
+                }
+                let cell = self.cell_rect(rect, idx);
+
+                // Selection alpha follows the same 0 → 255 → 0 envelope as
+                // `ListGizmo`. We hand it off to the data source so the cell
+                // can blend its own colors; for simple data sources that
+                // skip this, the cell just doesn't animate.
+                let selection_alpha = match &selection {
+                    SelectionVisual::Preselecting { index, alpha } if *index == idx => *alpha,
+                    SelectionVisual::Selecting { index } if *index == idx => 255,
+                    SelectionVisual::Postselecting { index, alpha } if *index == idx => *alpha,
+                    _ => 0,
+                };
+
+                ds.render_cell(canvas, resources, idx, &cell, selection_alpha);
+            }
+        }
+
+        canvas.restore();
+
+        // Scrollbar — drawn in rect's own coord space.
+        scroll::render_scrollbar(
+            canvas,
+            rect,
+            self.scroll_offset,
+            self.content_height(rect),
+            self.scroll.last_scroll_activity(),
+        );
+    }
+
+    pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {
+        let rect = nodevec[myid].rect;
+        let content_h = self.content_height(&rect);
+        let view_h = rect.height();
+        self.scroll
+            .update(view_h, content_h, &mut self.scroll_offset);
+    }
+
+    pub fn find_grab(
+        &mut self,
+        nodevec: &Vec<WatNode>,
+        myid: usize,
+        in_pt: Point,
+    ) -> Option<usize> {
+        let rect = nodevec[myid].rect;
+        // in_pt is already in rect-local space (caller translated).
+        // Convert to content space by undoing scroll.
+        let content_pt = Point {
+            x: in_pt.x,
+            y: in_pt.y - self.scroll_offset,
+        };
+        let hit = self
+            .cell_at(&rect, content_pt)
+            .filter(|idx| {
+                self.data_source
+                    .as_ref()
+                    .map(|d| d.is_selectable(*idx))
+                    .unwrap_or(false)
+            });
+        if self.scroll.press(in_pt, hit, self.scroll_offset) {
+            Some(myid)
+        } else {
+            None
+        }
+    }
+
+    pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, in_pt: Point) {
+        let rect = nodevec[myid].rect;
+        let content_h = self.content_height(&rect);
+        let view_h = rect.height();
+        self.scroll
+            .drag(in_pt, view_h, content_h, &mut self.scroll_offset);
+    }
+
+    pub fn ungrab(&mut self) {
+        if let Some(idx) = self.scroll.release() {
+            if let Some(cb) = self.on_selected.as_mut() {
+                cb(idx);
+            }
+        }
+    }
+}

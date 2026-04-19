@@ -2,6 +2,7 @@ pub mod button;
 pub mod dummy;
 pub mod frame;
 pub mod graph;
+pub mod grid;
 pub mod icon;
 pub mod image;
 pub mod label;

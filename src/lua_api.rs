@@ -493,6 +493,7 @@ const BUILDERS: &[(&str, &str)] = &[
     ("linear_gradient", "linear_gradient_gizmo"),
     ("switcher", "switcher_gizmo"),
     ("graph", "graph_gizmo"),
+    ("grid", "grid_gizmo"),
     ("rect", "rect_gizmo"),
     ("text", "simple_text_gizmo"),
     ("simple_text", "simple_text_gizmo"),
