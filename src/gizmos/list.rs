@@ -376,17 +376,55 @@ impl ListGizmo {
         }
     }
 
+    /// The per-level "natural" header height: full height when the list
+    /// was configured with a header AND the level's data source returns
+    /// non-empty header text; 0 otherwise.
+    fn level_header_height(&self, stack_index: usize) -> f32 {
+        let base = match &self.header {
+            Some(h) => h.height,
+            None => return 0.0,
+        };
+        match self.stack.get(stack_index) {
+            Some(entry) if !entry.dsh.data_source.header_text().is_empty() => base,
+            _ => 0.0,
+        }
+    }
+
+    /// The header height currently on screen — the level's natural height
+    /// when at rest, or an eased interpolation between the two involved
+    /// levels when a drill-in / drill-back transition is playing. This is
+    /// the single source of truth used by both the renderer and hit-testing
+    /// so they can never disagree about where the header ends.
+    fn effective_header_height(&self) -> f32 {
+        if self.stack.is_empty() {
+            return 0.0;
+        }
+        match &self.level_transition {
+            LevelTransitionState::NotTransitioning => {
+                self.level_header_height(self.stack.len() - 1)
+            }
+            LevelTransitionState::TransitioningIn(t)
+            | LevelTransitionState::TransitioningOut(t) => {
+                if self.stack.len() < 2 {
+                    self.level_header_height(self.stack.len() - 1)
+                } else {
+                    let top = self.level_header_height(self.stack.len() - 1);
+                    let below = self.level_header_height(self.stack.len() - 2);
+                    let v = t.value();
+                    below * (1.0 - v) + top * v
+                }
+            }
+        }
+    }
+
     fn render_with_data(
         &self,
         full_rect: &skia_safe::Rect,
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
-        let header_height = if let Some(header) = &self.header {
-            header.height
-        } else {
-            0.0
-        };
+        let header_height = self.effective_header_height();
+        let current_has_header = header_height > 0.0;
 
         let list_rect = Rect::from_xywh(
             full_rect.x(),
@@ -407,8 +445,9 @@ impl ListGizmo {
             header_height,
         );
 
-        // Draw the header background
-        if let Some(header) = &self.header {
+        // Draw the header background only when we're actually reserving
+        // space for a header on the current level.
+        if self.header.is_some() && current_has_header {
             let mut header_bg_paint = Paint::default();
             header_bg_paint.set_color(self.header_bg_color.resolve(&resources));
             header_bg_paint.set_anti_alias(true);
@@ -603,11 +642,7 @@ impl ListGizmo {
             return false;
         }
 
-        let header_height = if let Some(header) = &self.header {
-            header.height
-        } else {
-            0.0
-        };
+        let header_height = self.effective_header_height();
 
         let data_source = &self.stack.last().unwrap().dsh.data_source;
         let rect = &nodevec[myid].rect;
@@ -880,11 +915,7 @@ impl ListGizmo {
         myid: usize,
         in_pt: skia_safe::Point,
     ) -> Option<usize> {
-        let header_height = if let Some(header) = &self.header {
-            header.height
-        } else {
-            0.0
-        };
+        let header_height = self.effective_header_height();
 
         let pt = skia_safe::Point {
             x: in_pt.x,
@@ -976,11 +1007,7 @@ impl ListGizmo {
             }
         }
 
-        let header_height = if let Some(header) = &self.header {
-            header.height
-        } else {
-            0.0
-        };
+        let header_height = self.effective_header_height();
         let pt = skia_safe::Point {
             x: in_pt.x,
             y: in_pt.y - header_height,
