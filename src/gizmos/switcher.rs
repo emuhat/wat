@@ -143,6 +143,16 @@ impl SwitcherGizmo {
         Rc::new(RefCell::new(g))
     }
 
+    /// The page index the switcher will settle on. If a switch animation is
+    /// in flight, returns the target index so callers can react to the new
+    /// page during the cross-fade rather than after it completes.
+    pub fn target_index(&self) -> usize {
+        self.active_switch
+            .as_ref()
+            .map(|s| s.switching_to_index)
+            .unwrap_or(self.draw_index)
+    }
+
     pub fn switch_to_index(&mut self, index: usize, immediate: bool) {
         // For immediate switching just change the draw index
         if immediate {

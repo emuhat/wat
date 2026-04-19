@@ -8,6 +8,7 @@ use crate::gizmos::button::ButtonGizmo;
 use crate::gizmos::dummy::DummyGizmo;
 use crate::gizmos::frame::FrameGizmo;
 use crate::gizmos::graph::GraphGizmo;
+use crate::gizmos::icon::IconGizmo;
 use crate::gizmos::image::ImageGizmo;
 use crate::gizmos::label::LabelGizmo;
 use crate::gizmos::linear_gradient::LinearGradientGizmo;
@@ -31,6 +32,7 @@ pub enum Gizmo {
     Graph(Rc<RefCell<GraphGizmo>>),
     Row(Rc<RefCell<FrameGizmo>>),
     Column(Rc<RefCell<FrameGizmo>>),
+    Icon(Rc<RefCell<IconGizmo>>),
     Image(Rc<RefCell<ImageGizmo>>),
     Label(Rc<RefCell<LabelGizmo>>),
     LinearGradient(Rc<RefCell<LinearGradientGizmo>>),
@@ -58,6 +60,7 @@ impl Gizmo {
             Gizmo::Dummy(_rc) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Graph(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Icon(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Image(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Label(rc) => rc.borrow_mut().render(nodevec, myid, canvas, resources),
             Gizmo::LinearGradient(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
@@ -85,7 +88,7 @@ impl Gizmo {
             // Rect renders and hit-tests children, so it must tick them too.
             Gizmo::Rect(rc) => rc.borrow().update(nodevec, myid),
             Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) | Gizmo::Slider(_) => {}
-            Gizmo::Graph(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) => {}
+            Gizmo::Graph(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) | Gizmo::Icon(_) => {}
         }
     }
 
@@ -120,7 +123,11 @@ impl Gizmo {
                 rc.borrow_mut().ungrab();
                 true
             }
-            // Containers and non-interactive gizmos — a grab that reached
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
+                rc.borrow_mut().ungrab();
+                true
+            }
+            // Other containers / non-interactive gizmos — a grab that reached
             // them via the opens/closes fallback always "fires" on release.
             _ => true,
         }
@@ -183,6 +190,7 @@ impl Gizmo {
             Gizmo::Row(_) => "row_gizmo",
             Gizmo::Column(_) => "column_gizmo",
             Gizmo::Graph(_) => "graph_gizmo",
+            Gizmo::Icon(_) => "icon_gizmo",
             Gizmo::Image(_) => "image_gizmo",
             Gizmo::Label(_) => "label_gizmo",
             Gizmo::LinearGradient(_) => "linear_gradient_gizmo",
@@ -210,6 +218,7 @@ impl Gizmo {
                 rc.borrow_mut().apply_props(props, resources)
             }
             Gizmo::Graph(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Icon(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Image(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Label(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::LinearGradient(rc) => rc.borrow_mut().apply_props(props, resources),
@@ -245,6 +254,7 @@ impl Gizmo {
                     Gizmo::LinearGradient(LinearGradientGizmo::from_parsed(&props_map, &resources))
                 }
                 "graph_gizmo" => Gizmo::Graph(GraphGizmo::from_parsed(&props_map, &resources)),
+                "icon_gizmo" => Gizmo::Icon(IconGizmo::from_parsed(&props_map, &resources)),
                 "rect_gizmo" => Gizmo::Rect(RectGizmo::from_parsed(&props_map, &resources)),
                 "simple_text_gizmo" => Gizmo::SimpleText(SimpleTextGizmo::from_parsed(&props_map, &resources)),
                 "tab_bar_gizmo" => Gizmo::TabBar(TabBarGizmo::from_parsed(&props_map, &resources)),

@@ -1,0 +1,356 @@
+//! Shared scroll / tap-to-select state machine.
+//!
+//! Owns the finger-down → preselect → select → postselect progression plus
+//! grab-scroll and kinetic-scroll. Intentionally knows nothing about rows,
+//! cells, headers, or stacks — callers do their own hit testing and pass in
+//! the scroll offset + layout dimensions. Works for flat vertical lists
+//! (`ListGizmo`) and will work for grids.
+
+use crate::helpers::transition::Transition;
+use crate::helpers::velocity_tracker::VelocityTracker;
+use skia_safe::{Color, Paint, Point, RRect, Rect};
+use std::time::Instant;
+
+pub const KINETIC_DECAY: f32 = 0.97;
+pub const KINETIC_SCROLLING_THRESHOLD: f32 = 50.0;
+pub const SELECTION_TRANSITION_TIME: f32 = 0.2;
+pub const PRESELECTION_TRANSITION_TIME: f32 = 0.1;
+
+/// Distance in pixels the finger must travel before a press converts to a
+/// grab-scroll instead of a selection.
+pub const SCROLL_DRAG_THRESHOLD: f32 = 10.0;
+
+const SCROLLBAR_WIDTH: f32 = 4.0;
+const SCROLLBAR_MARGIN: f32 = 3.0;
+const SCROLLBAR_MIN_HEIGHT: f32 = 24.0;
+const SCROLLBAR_HOLD_SECONDS: f32 = 0.4;
+const SCROLLBAR_FADE_SECONDS: f32 = 0.35;
+const SCROLLBAR_PEAK_ALPHA: f32 = 140.0;
+
+struct GrabData {
+    grab_pt: Point,
+    initial_scroll_offset: f32,
+    velocity_tracker: VelocityTracker,
+}
+
+struct KineticData {
+    time: Instant,
+    scroll_velocity: f32,
+}
+
+struct PrePostSelectingState {
+    transition: Transition,
+    index: usize,
+}
+
+struct PrePreSelectingState {
+    time: Instant,
+    index: usize,
+}
+
+struct SelectingState {
+    index: usize,
+}
+
+enum State {
+    Idle,
+    PrePreSelecting(PrePreSelectingState),
+    PreSelecting(PrePostSelectingState),
+    Selecting(SelectingState),
+    PostSelecting(PrePostSelectingState),
+    GrabScrolling,
+    KineticScrolling(KineticData),
+}
+
+/// A snapshot of the current selection animation, for renderers that want to
+/// tint / animate the selected item.
+pub enum SelectionVisual {
+    None,
+    Preselecting { index: usize, alpha: u8 },
+    Selecting { index: usize },
+    Postselecting { index: usize, alpha: u8 },
+}
+
+pub struct ScrollController {
+    grab_data: Option<GrabData>,
+    state: State,
+    last_scroll_activity: Option<Instant>,
+}
+
+impl ScrollController {
+    pub fn new() -> Self {
+        Self {
+            grab_data: None,
+            state: State::Idle,
+            last_scroll_activity: None,
+        }
+    }
+
+    /// Wipe grab/selection state. Called when the caller swaps out its data
+    /// source and any in-flight interaction would be stale.
+    pub fn reset(&mut self) {
+        self.grab_data = None;
+        self.state = State::Idle;
+        self.last_scroll_activity = None;
+    }
+
+    pub fn selection_visual(&self) -> SelectionVisual {
+        match &self.state {
+            State::PreSelecting(s) => SelectionVisual::Preselecting {
+                index: s.index,
+                alpha: s.transition.alpha(),
+            },
+            State::Selecting(s) => SelectionVisual::Selecting { index: s.index },
+            State::PostSelecting(s) => SelectionVisual::Postselecting {
+                index: s.index,
+                alpha: s.transition.alpha(),
+            },
+            _ => SelectionVisual::None,
+        }
+    }
+
+    pub fn last_scroll_activity(&self) -> Option<Instant> {
+        self.last_scroll_activity
+    }
+
+    /// Press / grab-start. `pt` is in content space (same space used by the
+    /// caller's hit test). `hit` is the caller's hit-test result: `Some(idx)`
+    /// if the tap landed on a selectable item, `None` otherwise. Returns
+    /// `true` if the press should be claimed.
+    pub fn press(&mut self, pt: Point, hit: Option<usize>, initial_scroll_offset: f32) -> bool {
+        let new_state = match &self.state {
+            State::Idle | State::PostSelecting(_) => {
+                let Some(idx) = hit else {
+                    return false;
+                };
+                Some(State::PrePreSelecting(PrePreSelectingState {
+                    time: Instant::now(),
+                    index: idx,
+                }))
+            }
+            State::KineticScrolling(_) => Some(State::GrabScrolling),
+            _ => panic!("ScrollController::press called in unexpected state"),
+        };
+
+        self.grab_data = Some(GrabData {
+            grab_pt: pt,
+            velocity_tracker: VelocityTracker::new(),
+            initial_scroll_offset,
+        });
+
+        if let Some(s) = new_state {
+            self.state = s;
+        }
+        true
+    }
+
+    /// Pointer moved during a grab. Updates `*scroll_offset` (clamped) and
+    /// transitions select-ish states to `GrabScrolling` once the finger has
+    /// traveled past the drag threshold.
+    pub fn drag(
+        &mut self,
+        pt: Point,
+        view_height: f32,
+        content_height: f32,
+        scroll_offset: &mut f32,
+    ) {
+        if self.grab_data.is_none() {
+            return;
+        }
+
+        let (y_diff, initial) = {
+            let grab = self.grab_data.as_mut().unwrap();
+            grab.velocity_tracker.add_sample(pt);
+            (pt.y - grab.grab_pt.y, grab.initial_scroll_offset)
+        };
+        let _ = self.apply_scroll_offset(initial + y_diff, view_height, content_height, scroll_offset);
+
+        if y_diff.abs() > SCROLL_DRAG_THRESHOLD {
+            match &self.state {
+                State::PrePreSelecting(_) | State::PreSelecting(_) | State::Selecting(_) => {
+                    self.state = State::GrabScrolling;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Pointer released. Returns `Some(index)` if the caller should fire its
+    /// selection callback for that index.
+    pub fn release(&mut self) -> Option<usize> {
+        let next_idx: Option<usize> = match &self.state {
+            State::PrePreSelecting(s) => Some(s.index),
+            State::PreSelecting(s) => Some(s.index),
+            State::Selecting(s) => Some(s.index),
+            State::GrabScrolling => {
+                let mut next = State::Idle;
+                if let Some(grab) = &self.grab_data {
+                    if let Some(v) = grab.velocity_tracker.compute_velocity() {
+                        if v.y.abs() > KINETIC_SCROLLING_THRESHOLD {
+                            next = State::KineticScrolling(KineticData {
+                                time: Instant::now(),
+                                scroll_velocity: v.y,
+                            });
+                        }
+                    }
+                }
+                self.state = next;
+                self.grab_data = None;
+                return None;
+            }
+            State::PostSelecting(_) => {
+                self.state = State::Idle;
+                self.grab_data = None;
+                return None;
+            }
+            _ => {
+                self.grab_data = None;
+                return None;
+            }
+        };
+
+        self.grab_data = None;
+        let idx = next_idx?;
+        self.state = State::PostSelecting(PrePostSelectingState {
+            index: idx,
+            transition: Transition::new(false, SELECTION_TRANSITION_TIME),
+        });
+        Some(idx)
+    }
+
+    /// Tick the state machine. Progresses preselect/select/postselect timers
+    /// and runs kinetic scrolling (mutating `*scroll_offset`).
+    pub fn update(
+        &mut self,
+        view_height: f32,
+        content_height: f32,
+        scroll_offset: &mut f32,
+    ) {
+        let mut new_scroll_offset: Option<f32> = None;
+        let cur_offset = *scroll_offset;
+
+        if let Some(new_state) = match &mut self.state {
+            State::PrePreSelecting(s) => {
+                if s.time.elapsed().as_secs_f32() > PRESELECTION_TRANSITION_TIME {
+                    Some(State::PreSelecting(PrePostSelectingState {
+                        index: s.index,
+                        transition: Transition::new(true, SELECTION_TRANSITION_TIME),
+                    }))
+                } else {
+                    None
+                }
+            }
+            State::PreSelecting(s) => {
+                s.transition.update();
+                if s.transition.grab_time.elapsed().as_secs_f32() > SELECTION_TRANSITION_TIME {
+                    Some(State::Selecting(SelectingState { index: s.index }))
+                } else {
+                    None
+                }
+            }
+            State::PostSelecting(s) => {
+                s.transition.update();
+                if s.transition.grab_time.elapsed().as_secs_f32() > SELECTION_TRANSITION_TIME {
+                    Some(State::Idle)
+                } else {
+                    None
+                }
+            }
+            State::KineticScrolling(k) => {
+                let now = Instant::now();
+                let dt = now.duration_since(k.time).as_secs_f32();
+                new_scroll_offset = Some(cur_offset + k.scroll_velocity * dt);
+                k.scroll_velocity *= KINETIC_DECAY;
+                k.time = now;
+                if k.scroll_velocity.abs() < KINETIC_SCROLLING_THRESHOLD {
+                    Some(State::Idle)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        } {
+            self.state = new_state;
+        }
+
+        let at_end = self.apply_scroll_offset(
+            new_scroll_offset.unwrap_or(*scroll_offset),
+            view_height,
+            content_height,
+            scroll_offset,
+        );
+
+        if matches!(self.state, State::KineticScrolling(_)) && at_end {
+            self.state = State::Idle;
+        }
+    }
+
+    /// Clamp `*scroll_offset` to the valid range and record activity if it
+    /// moved. Returns `true` when pinned at either end (caller may use this
+    /// to terminate kinetic scrolling).
+    pub fn apply_scroll_offset(
+        &mut self,
+        new_offset: f32,
+        view_height: f32,
+        content_height: f32,
+        scroll_offset: &mut f32,
+    ) -> bool {
+        if content_height <= view_height {
+            *scroll_offset = 0.0;
+            return true;
+        }
+        let max_scroll = content_height - view_height;
+        let clamped = new_offset.clamp(-max_scroll, 0.0);
+        if (clamped - *scroll_offset).abs() > 0.01 {
+            self.last_scroll_activity = Some(Instant::now());
+        }
+        *scroll_offset = clamped;
+        *scroll_offset >= 0.0 || *scroll_offset <= -max_scroll
+    }
+}
+
+/// Draw a fading scrollbar along the right edge of `rect`. `content_height`
+/// is measured in the same space as `rect.height()` — caller is responsible
+/// for passing a consistent pair.
+pub fn render_scrollbar(
+    canvas: &skia_safe::canvas::Canvas,
+    rect: &Rect,
+    scroll_offset: f32,
+    content_height: f32,
+    last_activity: Option<Instant>,
+) {
+    let alpha = match last_activity {
+        None => return,
+        Some(t) => {
+            let dt = t.elapsed().as_secs_f32();
+            if dt < SCROLLBAR_HOLD_SECONDS {
+                SCROLLBAR_PEAK_ALPHA
+            } else if dt < SCROLLBAR_HOLD_SECONDS + SCROLLBAR_FADE_SECONDS {
+                let f = (dt - SCROLLBAR_HOLD_SECONDS) / SCROLLBAR_FADE_SECONDS;
+                SCROLLBAR_PEAK_ALPHA * (1.0 - f)
+            } else {
+                return;
+            }
+        }
+    };
+
+    let list_h = rect.height();
+    if content_height <= list_h {
+        return;
+    }
+
+    let max_scroll = content_height - list_h;
+    let frac_pos = ((-scroll_offset) / max_scroll).clamp(0.0, 1.0);
+    let frac_visible = (list_h / content_height).clamp(0.0, 1.0);
+
+    let bar_h = (list_h * frac_visible).max(SCROLLBAR_MIN_HEIGHT);
+    let bar_y = rect.top() + (list_h - bar_h) * frac_pos;
+    let bar_x = rect.right() - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH;
+
+    let bar_rect = Rect::from_xywh(bar_x, bar_y, SCROLLBAR_WIDTH, bar_h);
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    paint.set_color(Color::from_argb(alpha.round() as u8, 0, 0, 0));
+    let radius = SCROLLBAR_WIDTH * 0.5;
+    canvas.draw_rrect(RRect::new_rect_xy(bar_rect, radius, radius), &paint);
+}

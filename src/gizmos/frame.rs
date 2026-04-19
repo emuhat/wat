@@ -12,6 +12,7 @@ fn f32_to_u8(value: f32) -> u8 {
 
 pub struct FrameGizmo {
     pub alpha: Option<f32>,
+    on_pressed: Option<Box<dyn FnMut()>>,
 }
 
 impl FrameGizmo {
@@ -94,13 +95,35 @@ impl FrameGizmo {
             }
         }
 
+        // If this frame has a tap handler and no child claimed the grab,
+        // claim it ourselves so `ungrab` can fire the callback.
+        if self.on_pressed.is_some() {
+            return Some(myid);
+        }
+
         None // nothing grabbed
+    }
+
+    pub fn ungrab(&mut self) {
+        if let Some(cb) = &mut self.on_pressed {
+            cb();
+        }
+    }
+
+    pub fn set_on_pressed<F>(&mut self, f: F)
+    where
+        F: FnMut() + 'static,
+    {
+        self.on_pressed = Some(Box::new(f));
     }
 }
 
 impl FrameGizmo {
     fn new_empty() -> Self {
-        Self { alpha: None }
+        Self {
+            alpha: None,
+            on_pressed: None,
+        }
     }
 
     pub fn apply_props(

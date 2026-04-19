@@ -2,8 +2,8 @@ use crate::base::PropType;
 use crate::base::Resources;
 use crate::color::WatColor;
 use crate::gizmos::button::ButtonGizmo;
+use crate::helpers::scroll::{self, ScrollController, SelectionVisual};
 use crate::helpers::transition::Transition;
-use crate::helpers::velocity_tracker::VelocityTracker;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use crate::parse_helpers::get_string_prop;
@@ -17,20 +17,8 @@ use skia_safe::Rect;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
 
-const KINETIC_DECAY: f32 = 0.97;
-const KINETIC_SCROLLING_THRESHOLD: f32 = 50.0;
-const SELECTION_TRANSITION_TIME: f32 = 0.2;
-const PRESELECTION_TRANSITION_TIME: f32 = 0.1;
 const LEVEL_TRANSITION_TIME: f32 = 0.25;
-
-const SCROLLBAR_WIDTH: f32 = 4.0;
-const SCROLLBAR_MARGIN: f32 = 3.0;
-const SCROLLBAR_MIN_HEIGHT: f32 = 24.0;
-const SCROLLBAR_HOLD_SECONDS: f32 = 0.4;
-const SCROLLBAR_FADE_SECONDS: f32 = 0.35;
-const SCROLLBAR_PEAK_ALPHA: f32 = 140.0;
 
 pub trait ListDataTrait {
     fn len(&self) -> usize;
@@ -53,41 +41,6 @@ pub trait ListDataTrait {
     /// populate its internal layout cache. Default impl is a no-op for
     /// uniform-height data sources.
     fn ensure_layout(&self, _resources: &Resources, _width: f32) {}
-}
-
-struct GrabData {
-    grab_pt: skia_safe::Point,
-    initial_scroll_offset: f32,
-    velocity_tracker: VelocityTracker,
-}
-
-struct KineticData {
-    time: Instant,
-    scroll_velocity: f32,
-}
-
-struct PrePostSelectingState {
-    transition: Transition,
-    index: usize,
-}
-
-struct PrePreSelectingState {
-    time: Instant,
-    index: usize,
-}
-
-struct SelectingState {
-    index: usize,
-}
-
-enum ListState {
-    Idle,
-    PrePreSelecting(PrePreSelectingState),
-    PreSelecting(PrePostSelectingState),
-    Selecting(SelectingState),
-    PostSelecting(PrePostSelectingState),
-    GrabScrolling,
-    KineticScrolling(KineticData),
 }
 
 pub type ItemHandler = RefCell<Box<dyn FnMut(usize) -> Option<DataSourceAndHandler>>>;
@@ -141,14 +94,11 @@ pub struct ListGizmo {
     pub primary_font_index: Option<usize>,
     pub secondary_font_index: Option<usize>,
     header_bg_color: WatColor,
-    grab_data: Option<GrabData>,
-    kinetic_data: Option<KineticData>,
-    state: ListState,
+    scroll: ScrollController,
     header: Option<HeaderInfo>,
     stack: Vec<StackEntry>,
     back_button: Option<BackButtonStuff>,
     level_transition: LevelTransitionState,
-    last_scroll_activity: Option<Instant>,
 }
 
 impl ListGizmo {
@@ -241,37 +191,23 @@ impl ListGizmo {
         // First — render all the backgrounds. Walk from first_visible,
         // accumulating y starting at 0 (the pre-translate puts us at the top
         // of the first visible item).
+        let selection = self.scroll.selection_visual();
         let mut bg_y = 0.0;
         for n in first_visible..last_visible {
             let h = data_source.item_height(n);
             let color_rect = skia_safe::Rect::from_xywh(0.0, bg_y, rect.width(), h);
 
-            if let Some(color) = match &self.state {
-                ListState::PreSelecting(state) => {
-                    if state.index == n {
-                        let alpha = state.transition.alpha();
-                        Some(Color::from_argb(alpha, 0, 0, 255))
-                    } else {
-                        None
-                    }
+            let color = match &selection {
+                SelectionVisual::Preselecting { index, alpha } if *index == n => {
+                    Some(Color::from_argb(*alpha, 0, 0, 255))
                 }
-                ListState::Selecting(state) => {
-                    if state.index == n {
-                        Some(Color::BLUE)
-                    } else {
-                        None
-                    }
-                }
-                ListState::PostSelecting(state) => {
-                    if state.index == n {
-                        let alpha = state.transition.alpha();
-                        Some(Color::from_argb(alpha, 0, 0, 255))
-                    } else {
-                        None
-                    }
+                SelectionVisual::Selecting { index } if *index == n => Some(Color::BLUE),
+                SelectionVisual::Postselecting { index, alpha } if *index == n => {
+                    Some(Color::from_argb(*alpha, 0, 0, 255))
                 }
                 _ => None,
-            } {
+            };
+            if let Some(color) = color {
                 debug_paint.set_color(color);
                 canvas.draw_rect(color_rect, &debug_paint);
             }
@@ -284,51 +220,6 @@ impl ListGizmo {
         data_source.render(canvas, &resources, first_visible, last_visible);
 
         canvas.restore();
-    }
-
-    fn render_scrollbar(
-        &self,
-        stack_index: usize,
-        canvas: &skia_safe::canvas::Canvas,
-        rect: &skia_safe::Rect,
-    ) {
-        let alpha = match self.last_scroll_activity {
-            None => return,
-            Some(t) => {
-                let dt = t.elapsed().as_secs_f32();
-                if dt < SCROLLBAR_HOLD_SECONDS {
-                    SCROLLBAR_PEAK_ALPHA
-                } else if dt < SCROLLBAR_HOLD_SECONDS + SCROLLBAR_FADE_SECONDS {
-                    let f = (dt - SCROLLBAR_HOLD_SECONDS) / SCROLLBAR_FADE_SECONDS;
-                    SCROLLBAR_PEAK_ALPHA * (1.0 - f)
-                } else {
-                    return;
-                }
-            }
-        };
-
-        let entry = &self.stack[stack_index];
-        let data_source = &entry.dsh.data_source;
-        let total_h = Self::content_height(data_source.as_ref());
-        let list_h = rect.height();
-        if total_h <= list_h {
-            return;
-        }
-
-        let max_scroll = total_h - list_h;
-        let frac_pos = ((-entry.scroll_offset) / max_scroll).clamp(0.0, 1.0);
-        let frac_visible = (list_h / total_h).clamp(0.0, 1.0);
-
-        let bar_h = (list_h * frac_visible).max(SCROLLBAR_MIN_HEIGHT);
-        let bar_y = rect.top() + (list_h - bar_h) * frac_pos;
-        let bar_x = rect.right() - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH;
-
-        let bar_rect = Rect::from_xywh(bar_x, bar_y, SCROLLBAR_WIDTH, bar_h);
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        paint.set_color(Color::from_argb(alpha.round() as u8, 0, 0, 0));
-        let radius = SCROLLBAR_WIDTH * 0.5;
-        canvas.draw_rrect(RRect::new_rect_xy(bar_rect, radius, radius), &paint);
     }
 
     fn render_header(
@@ -457,11 +348,19 @@ impl ListGizmo {
         match &self.level_transition {
             // Not transitioning -- the normal state -- just draw the list at the top of the stack
             LevelTransitionState::NotTransitioning => {
-                self.render_list(self.stack.len() - 1, &canvas, &resources, &list_rect);
-                self.render_scrollbar(self.stack.len() - 1, &canvas, &list_rect);
+                let top = self.stack.len() - 1;
+                self.render_list(top, &canvas, &resources, &list_rect);
+                let entry = &self.stack[top];
+                scroll::render_scrollbar(
+                    canvas,
+                    &list_rect,
+                    entry.scroll_offset,
+                    Self::content_height(entry.dsh.data_source.as_ref()),
+                    self.scroll.last_scroll_activity(),
+                );
 
-                if let Some(header) = &self.header {
-                    self.render_header(self.stack.len() - 1, &header_rect, &canvas, &resources);
+                if self.header.is_some() {
+                    self.render_header(top, &header_rect, &canvas, &resources);
                 }
             }
 
@@ -536,14 +435,11 @@ impl ListGizmo {
             primary_font_index: None,
             secondary_font_index: None,
             header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
-            grab_data: None,
-            kinetic_data: None,
-            state: ListState::Idle,
+            scroll: ScrollController::new(),
             stack: Vec::with_capacity(5),
             header: None,
             back_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
-            last_scroll_activity: None,
         }
     }
 
@@ -621,54 +517,26 @@ impl ListGizmo {
     }
 
     pub fn set_data_source(&mut self, dsh: DataSourceAndHandler) {
-        self.grab_data = None;
-        self.kinetic_data = None;
-        self.state = ListState::Idle;
-
+        self.scroll.reset();
         self.stack = vec![StackEntry {
             scroll_offset: 0.0,
             dsh: dsh,
         }];
     }
 
-    fn update_scroll_offset(
-        &mut self,
-        nodevec: &Vec<WatNode>,
-        myid: usize,
-        new_scroll_offset: Option<f32>,
-    ) -> bool {
-        let num_data_entries = self.num_data_entries();
-        if num_data_entries == 0 {
-            return false;
-        }
-
-        let header_height = self.effective_header_height();
-
-        let data_source = &self.stack.last().unwrap().dsh.data_source;
-        let rect = &nodevec[myid].rect;
-        let total_item_height = Self::content_height(data_source.as_ref()) + header_height;
-
-        // Skip all this is there's no scrolling needed
-        if total_item_height < rect.height() {
-            return true;
-        }
-
-        let max_scroll_height = total_item_height - rect.height();
-        if let Some(new_scroll_offset) = new_scroll_offset {
-            let clamped = new_scroll_offset.clamp(-max_scroll_height, 0.0);
-            let prev = self.cur_scroll_offset();
-            if (clamped - prev).abs() > 0.01 {
-                self.last_scroll_activity = Some(Instant::now());
-            }
-            self.cur_stack_mut().scroll_offset = clamped;
-        }
-
-        let cur_scroll_offset = self.cur_scroll_offset();
-        cur_scroll_offset >= 0.0 || cur_scroll_offset <= -max_scroll_height // at the start/end
-    }
-
     fn cur_stack_mut(&mut self) -> &mut StackEntry {
         self.stack.last_mut().unwrap()
+    }
+
+    /// Returns (view_height, content_height) used for scroll clamping and
+    /// kinetic termination. Caller must ensure `self.stack` is non-empty.
+    fn view_and_content_height(&self, nodevec: &Vec<WatNode>, myid: usize) -> (f32, f32) {
+        let header_height = self.effective_header_height();
+        let view_height = nodevec[myid].rect.height();
+        let content_height =
+            Self::content_height(self.stack.last().unwrap().dsh.data_source.as_ref())
+                + header_height;
+        (view_height, content_height)
     }
 
     fn cur_scroll_offset(&self) -> f32 {
@@ -676,14 +544,6 @@ impl ListGizmo {
             last.scroll_offset
         } else {
             0.0
-        }
-    }
-
-    fn num_data_entries(&self) -> usize {
-        if let Some(last) = &self.stack.last() {
-            last.dsh.data_source.len()
-        } else {
-            0
         }
     }
 
@@ -713,89 +573,14 @@ impl ListGizmo {
             self.level_transition = LevelTransitionState::NotTransitioning;
         }
 
-        let mut new_scroll_offset = None;
-        let cur_scroll_offset = self.cur_scroll_offset();
-
-        // State update
-        if let Some(new_state) = match &mut self.state {
-            ListState::PrePreSelecting(state) => {
-                let now = Instant::now();
-                let dt = now.duration_since(state.time).as_secs_f32();
-
-                // After a delay, transition to preselecting
-                if dt > PRESELECTION_TRANSITION_TIME {
-                    Some(ListState::PreSelecting(PrePostSelectingState {
-                        index: state.index,
-                        transition: Transition::new(true, SELECTION_TRANSITION_TIME),
-                    }))
-                } else {
-                    None
-                }
-            }
-
-            // After N seconds, preselecting transitions to Selecting
-            ListState::PreSelecting(state) => {
-                state.transition.update();
-
-                let now = Instant::now();
-                let dt = now.duration_since(state.transition.grab_time).as_secs_f32();
-
-                // After a second transition to selecting state
-                if dt > SELECTION_TRANSITION_TIME {
-                    Some(ListState::Selecting(SelectingState { index: state.index }))
-                } else {
-                    None
-                }
-            }
-
-            // After N seconds, preselecting transitions to Selecting
-            ListState::PostSelecting(state) => {
-                state.transition.update();
-
-                let now = Instant::now();
-                let dt = now.duration_since(state.transition.grab_time).as_secs_f32();
-
-                // After a second transition to selecting state
-                if dt > SELECTION_TRANSITION_TIME {
-                    Some(ListState::Idle)
-                } else {
-                    None
-                }
-            }
-
-            // Handle the kinetic scrolling update
-            ListState::KineticScrolling(state) => {
-                let now = Instant::now();
-                let dt = now.duration_since(state.time).as_secs_f32();
-                new_scroll_offset = Some(cur_scroll_offset + state.scroll_velocity * dt);
-                state.scroll_velocity *= KINETIC_DECAY;
-
-                // Update timestamp for next frame
-                state.time = now;
-
-                // If the velocity has fallen low enough, switch back to Idle mode -- otherwise stay kinetic
-                if state.scroll_velocity.abs() < KINETIC_SCROLLING_THRESHOLD {
-                    Some(ListState::Idle)
-                } else {
-                    None
-                }
-            }
-
-            _ => None, // everything else stays the same
-        } {
-            self.state = new_state; // Apply the new state if there is one
+        if self.stack.is_empty() {
+            return;
         }
 
-        // update the scroll offset
-        let at_list_end = self.update_scroll_offset(nodevec, myid, new_scroll_offset);
-
-        if let ListState::KineticScrolling(_data) = &self.state {
-            // println!("It's Bar with: {:?}", data);
-            if at_list_end {
-                self.state = ListState::Idle;
-                // println!("at end");
-            }
-        }
+        let (view_height, content_height) = self.view_and_content_height(nodevec, myid);
+        let last = self.stack.last_mut().unwrap();
+        self.scroll
+            .update(view_height, content_height, &mut last.scroll_offset);
     }
 
     pub fn ungrab(rc: Rc<RefCell<ListGizmo>>) {
@@ -819,71 +604,15 @@ impl ListGizmo {
     }
 
     pub fn ungrab_internal(&mut self) {
-        // First, decide what to do based on the *current* state
-        let next = match &self.state {
-            // These all trigger the callback and go to PostSelecting
-            ListState::PrePreSelecting(s) => Some(s.index),
-            ListState::PreSelecting(s) => Some(s.index),
-            ListState::Selecting(s) => Some(s.index),
-
-            // Handle grab scrolling → idle or kinetic
-            ListState::GrabScrolling => {
-                let mut next_state = ListState::Idle;
-
-                if let Some(grab_data) = &self.grab_data {
-                    if let Some(velocity) = grab_data.velocity_tracker.compute_velocity() {
-                        if velocity.y.abs() > KINETIC_SCROLLING_THRESHOLD {
-                            next_state = ListState::KineticScrolling(KineticData {
-                                time: Instant::now(),
-                                scroll_velocity: velocity.y,
-                            });
-                        }
-                    }
-                }
-
-                self.state = next_state;
-                self.grab_data = None;
-                return;
+        if let Some(index) = self.scroll.release() {
+            let next_dsh = {
+                let mut handler = self.cur_stack_mut().dsh.item_handler.borrow_mut();
+                handler(index)
+            };
+            if let Some(next_dsh) = next_dsh {
+                self.push_dsh(next_dsh);
             }
-
-            // PostSelecting → Idle
-            ListState::PostSelecting(_) => {
-                self.state = ListState::Idle;
-                self.grab_data = None;
-                return;
-            }
-
-            // Everything else: no change
-            _ => {
-                self.grab_data = None;
-                return;
-            }
-        };
-
-        // If we got here, we have an index and must fire the callback
-        let index = match next {
-            Some(i) => i,
-            None => {
-                self.grab_data = None;
-                return;
-            }
-        };
-
-        let next_dsh = {
-            let mut handler = self.cur_stack_mut().dsh.item_handler.borrow_mut();
-            handler(index)
-        };
-
-        if let Some(next_dsh) = next_dsh {
-            self.push_dsh(next_dsh);
         }
-
-        self.state = ListState::PostSelecting(PrePostSelectingState {
-            index,
-            transition: Transition::new(false, SELECTION_TRANSITION_TIME),
-        });
-
-        self.grab_data = None;
     }
 
     fn push_dsh(&mut self, dsh: DataSourceAndHandler) {
@@ -902,9 +631,7 @@ impl ListGizmo {
             return;
         }
 
-        self.grab_data = None;
-        self.kinetic_data = None;
-        self.state = ListState::Idle;
+        self.scroll.reset();
         self.level_transition =
             LevelTransitionState::TransitioningOut(Transition::new(false, LEVEL_TRANSITION_TIME));
     }
@@ -937,74 +664,45 @@ impl ListGizmo {
             }
         }
 
-        if let Some(last) = self.stack.last() {
-            // Ignore header clicks for now
-            if in_pt.y < header_height {
-                return None;
-            }
+        if self.stack.is_empty() {
+            return None;
+        }
+        // Ignore header clicks for now
+        if in_pt.y < header_height {
+            return None;
+        }
 
-            let cur_scroll_offset = self.cur_scroll_offset();
-            let data_source = last.dsh.data_source.clone();
+        let cur_scroll_offset = self.cur_scroll_offset();
+        let data_source = self.stack.last().unwrap().dsh.data_source.clone();
 
-            // Figure out which item (if any) the tap lands on. A tap in the
-            // whitespace past the last item returns None — no preselect, no
-            // grab, no scroll initiation.
-            let hit_item =
-                Self::item_at_y(data_source.as_ref(), pt.y - cur_scroll_offset);
+        // Figure out which item (if any) the tap lands on. A tap in the
+        // whitespace past the last item, or on a non-selectable item, means
+        // `hit = None` and the controller decides what to do.
+        let hit = match Self::item_at_y(data_source.as_ref(), pt.y - cur_scroll_offset) {
+            Some(idx) if data_source.is_selectable(idx) => Some(idx),
+            _ => None,
+        };
 
-            // From Idle/PostSelecting, a tap that doesn't hit an item is a no-op.
-            // From KineticScrolling, any tap arrests the kinetic and switches to
-            // grab-scrolling regardless of hit-test.
-            let new_state = match &self.state {
-                ListState::Idle | ListState::PostSelecting(_) => {
-                    let Some(idx) = hit_item else {
-                        return None;
-                    };
-                    if !data_source.is_selectable(idx) {
-                        return None;
-                    }
-                    Some(ListState::PrePreSelecting(PrePreSelectingState {
-                        time: Instant::now(),
-                        index: idx,
-                    }))
-                }
-                ListState::KineticScrolling(_) => Some(ListState::GrabScrolling),
-                _ => {
-                    panic!("Invalid state at find_grab");
-                }
-            };
-
-            self.grab_data = Some(GrabData {
-                grab_pt: pt,
-                velocity_tracker: VelocityTracker::new(),
-                initial_scroll_offset: cur_scroll_offset,
-            });
-
-            if let Some(new_state) = new_state {
-                self.state = new_state;
-            }
-
+        if self.scroll.press(pt, hit, cur_scroll_offset) {
             Some(myid)
         } else {
             None
         }
     }
 
-    // on move:
-    //   State can't be KineticScrolling or Idle
-    //   If Preselecting or Selecting -- may transition to GrabScrolling or stay as is
-    //   If GrabScrolling -- stays there
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, in_pt: skia_safe::Point) {
         if let Some(back_button) = self.back_button.as_mut() {
             if back_button.grabbed {
-                // println!("BACK BUTTON UPDATE!!!!!");
                 back_button
                     .button
                     .borrow_mut()
                     .grab_moved_with_rect(&back_button.rect, in_pt);
-                // return Some(myid);
                 return;
             }
+        }
+
+        if self.stack.is_empty() {
+            return;
         }
 
         let header_height = self.effective_header_height();
@@ -1013,44 +711,9 @@ impl ListGizmo {
             y: in_pt.y - header_height,
         };
 
-        // maybe should panic here? This should always exist at this point
-        if self.grab_data.is_none() {
-            return;
-        }
-
-        // We do this regardless when we're moving around in a grabbed state -- compute the updated
-        // scroll offset and capture the filtered velocity
-        let mut new_scroll_offset: Option<f32> = None;
-        if let Some(grab_data) = &mut self.grab_data {
-            let y_diff = pt.y - grab_data.grab_pt.y;
-            grab_data.velocity_tracker.add_sample(pt);
-            new_scroll_offset = Some(grab_data.initial_scroll_offset + y_diff);
-        }
-
-        // update the scroll offset
-        let _ = self.update_scroll_offset(nodevec, myid, new_scroll_offset);
-
-        // helper lambda used below
-        let maybe_transition_to_grab_scrolling = || {
-            if (pt.y - self.grab_data.as_ref().unwrap().grab_pt.y).abs() > 10.0 {
-                // println!("transition to grab scroll");
-                Some(ListState::GrabScrolling)
-            } else {
-                None
-            }
-        };
-
-        // State update
-        if let Some(new_state) = match &self.state {
-            // For both of these, if the finger has moved enough we abandon the selection and
-            // switch to grab scrolling mode
-            ListState::Selecting(_) => maybe_transition_to_grab_scrolling(),
-            ListState::PreSelecting(_) => maybe_transition_to_grab_scrolling(),
-            ListState::PrePreSelecting(_) => maybe_transition_to_grab_scrolling(),
-
-            _ => None, // everything else stays the same
-        } {
-            self.state = new_state; // Apply the new state if there is one
-        }
+        let (view_height, content_height) = self.view_and_content_height(nodevec, myid);
+        let last = self.stack.last_mut().unwrap();
+        self.scroll
+            .drag(pt, view_height, content_height, &mut last.scroll_offset);
     }
 }

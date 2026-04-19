@@ -488,6 +488,7 @@ const BUILDERS: &[(&str, &str)] = &[
     ("slider", "slider_gizmo"),
     ("label", "label_gizmo"),
     ("list", "list_gizmo"),
+    ("icon", "icon_gizmo"),
     ("image", "image_gizmo"),
     ("linear_gradient", "linear_gradient_gizmo"),
     ("switcher", "switcher_gizmo"),
