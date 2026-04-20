@@ -164,20 +164,49 @@ fn lua_value_to_json(value: &LuaValue) -> serde_json::Value {
 }
 
 /// Collect child gizmo nodes from the array portion of a Lua table.
+///
+/// Contract:
+/// - Integer-indexed entries whose value is a table with `_type` set are
+///   gizmos and get appended as children.
+/// - Integer-indexed entries whose value is a table *without* `_type` are
+///   treated as a nested list: their own `_type`-bearing entries are
+///   spliced in. Depth-1 only; deeper nesting is ignored.
+/// - Anything else (non-table values, tables without either shape) is
+///   silently dropped.
+///
+/// The splice rule lets end-user Lua build a list of gizmos with a `for`
+/// loop and drop the whole list into a parent's children position, without
+/// needing `table.unpack` (which Lua only honors as the last entry in a
+/// table literal). Templates are plain Lua functions that return `_type`-
+/// tagged tables — no new DSL concept.
 fn collect_children(tbl: &LuaTable) -> Vec<LuaValue> {
     let mut children = Vec::new();
     let len = tbl.raw_len();
     for i in 1..=len {
-        if let Ok(val) = tbl.raw_get::<LuaValue>(i) {
-            if let LuaValue::Table(ref child_tbl) = val {
-                // Only collect tables that have _type (are gizmo nodes)
-                if child_tbl.get::<LuaValue>("_type").ok().is_some() {
-                    children.push(val);
-                }
+        let Ok(val) = tbl.raw_get::<LuaValue>(i) else { continue };
+        let LuaValue::Table(ref child_tbl) = val else { continue };
+        if has_type_tag(child_tbl) {
+            children.push(val);
+            continue;
+        }
+        // Nested list: splice its _type'd entries in (depth-1).
+        let inner_len = child_tbl.raw_len();
+        for j in 1..=inner_len {
+            let Ok(inner_val) = child_tbl.raw_get::<LuaValue>(j) else { continue };
+            let LuaValue::Table(ref inner_tbl) = inner_val else { continue };
+            if has_type_tag(inner_tbl) {
+                children.push(inner_val);
             }
         }
     }
     children
+}
+
+/// `true` iff the table has a non-nil `_type` string. Missing keys come back
+/// as `Ok(Nil)` from mlua's `get`, so an `.ok().is_some()` check is useless
+/// — we need to look at the value.
+fn has_type_tag(tbl: &LuaTable) -> bool {
+    matches!(tbl.get::<LuaValue>("_type"), Ok(LuaValue::String(_)))
 }
 
 /// Build a `scoped path → [old node indices]` map from an existing nodevec.
