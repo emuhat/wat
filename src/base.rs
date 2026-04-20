@@ -124,6 +124,10 @@ pub struct Resources {
     color_name_map: HashMap<String, usize>,
     colors: Vec<skia_safe::Color>,
     pub pack_map: HashMap<String, HashMap<String, PropType>>,
+    /// Interior-mutable so `&Resources` consumers (render_cell, etc.) can
+    /// still drive loads. The `Rc` is cheap to clone into closures; the
+    /// cache itself is single-threaded (render is on one thread).
+    pub svg_cache: std::rc::Rc<std::cell::RefCell<crate::helpers::svg_cache::SvgCache>>,
 }
 
 impl Resources {
@@ -238,6 +242,9 @@ impl Resources {
             color_name_map: color_name_map,
             colors: colors,
             pack_map: packs,
+            svg_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::helpers::svg_cache::SvgCache::new(),
+            )),
         }
     }
 }

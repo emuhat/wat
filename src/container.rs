@@ -82,6 +82,11 @@ impl WatContainer {
     pub fn render(&self, canvas: &skia_safe::Canvas) {
         canvas.clear(Color::BLACK);
 
+        // Drain any async SVG loads that completed since the last frame.
+        // Must come before `render_frame` so newly-ready entries are
+        // visible to `SvgCache::get()` calls made during render.
+        self.bundle.resources.svg_cache.borrow_mut().tick();
+
         self.update_tree();
 
         self.render_frame(canvas);
