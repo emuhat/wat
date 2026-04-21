@@ -1,9 +1,10 @@
 use crate::base::PropType;
 use crate::base::Resources;
+use crate::color::WatColor;
 use crate::helpers::scroll::{self, ScrollController, SelectionVisual};
 use crate::node::WatNode;
 use crate::parse_helpers;
-use skia_safe::{ClipOp, Point, Rect};
+use skia_safe::{ClipOp, Color, Paint, Point, RRect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -49,6 +50,15 @@ pub struct GridGizmo {
     /// available inner width (ignoring `cell_width`). When `None`, the column
     /// count is derived from `cell_width`.
     forced_columns: Option<usize>,
+    background_color: WatColor,
+    /// Optional per-grid color overrides surfaced for data sources. The
+    /// grid itself doesn't paint these — `PresetsDataSource` (and any other
+    /// consumer) reads them via the accessor methods and falls back to the
+    /// theme's color table if unset.
+    tile_base: Option<WatColor>,
+    tile_selected: Option<WatColor>,
+    text_color: Option<WatColor>,
+    pressed_text_color: Option<WatColor>,
     scroll: ScrollController,
     scroll_offset: f32,
     data_source: Option<Rc<dyn GridDataTrait>>,
@@ -64,6 +74,11 @@ impl GridGizmo {
             cell_gap_y: 10.0,
             padding: 10.0,
             forced_columns: None,
+            background_color: WatColor::from(Color::WHITE),
+            tile_base: None,
+            tile_selected: None,
+            text_color: None,
+            pressed_text_color: None,
             scroll: ScrollController::new(),
             scroll_offset: 0.0,
             data_source: None,
@@ -74,7 +89,7 @@ impl GridGizmo {
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
-        _resources: &Resources,
+        resources: &Resources,
     ) {
         self.cell_width = parse_helpers::get_f32_prop(props, "cell_width").unwrap_or(100.0);
         self.cell_height = parse_helpers::get_f32_prop(props, "cell_height").unwrap_or(100.0);
@@ -84,6 +99,33 @@ impl GridGizmo {
         self.cell_gap_y = parse_helpers::get_f32_prop(props, "cell_gap_y").unwrap_or(gap);
         self.padding = parse_helpers::get_f32_prop(props, "padding").unwrap_or(10.0);
         self.forced_columns = parse_helpers::get_usize_prop(props, "columns").filter(|n| *n > 0);
+        self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.tile_base = parse_helpers::get_color_prop(props, "tile_base", resources);
+        self.tile_selected = parse_helpers::get_color_prop(props, "tile_selected", resources);
+        self.text_color = parse_helpers::get_color_prop(props, "text_color", resources);
+        self.pressed_text_color =
+            parse_helpers::get_color_prop(props, "pressed_text_color", resources);
+    }
+
+    /// Resolved `tile_base` override (None if the Lua prop wasn't set).
+    pub fn tile_base(&self, resources: &Resources) -> Option<Color> {
+        self.tile_base.as_ref().map(|c| c.resolve(resources))
+    }
+
+    /// Resolved `tile_selected` override (None if the Lua prop wasn't set).
+    pub fn tile_selected(&self, resources: &Resources) -> Option<Color> {
+        self.tile_selected.as_ref().map(|c| c.resolve(resources))
+    }
+
+    /// Resolved `text_color` override (None if the Lua prop wasn't set).
+    pub fn text_color(&self, resources: &Resources) -> Option<Color> {
+        self.text_color.as_ref().map(|c| c.resolve(resources))
+    }
+
+    /// Resolved `pressed_text_color` override (None if the Lua prop wasn't set).
+    pub fn pressed_text_color(&self, resources: &Resources) -> Option<Color> {
+        self.pressed_text_color.as_ref().map(|c| c.resolve(resources))
     }
 
     pub fn from_parsed(
@@ -242,7 +284,6 @@ impl GridGizmo {
         resources: &Resources,
     ) {
         let rect = &nodevec[myid].rect;
-        nodevec[myid].render_bg(canvas, resources);
 
         let Some(ds) = self.data_source.as_ref() else {
             return;
@@ -250,7 +291,19 @@ impl GridGizmo {
         ds.ensure_layout(resources, rect);
 
         canvas.save();
-        canvas.clip_rect(rect, ClipOp::Intersect, true);
+        // Rounded-rect clip + background fill, matching ListGizmo's
+        // container treatment (see `list.rs::render`). The fill color
+        // defaults to white but can be overridden via `background_color`.
+        let clip_radius = 10.0;
+        canvas.clip_rrect(
+            RRect::new_rect_xy(rect, clip_radius, clip_radius),
+            ClipOp::Intersect,
+            true,
+        );
+        let mut fill = Paint::default();
+        fill.set_color(self.background_color.resolve(resources));
+        canvas.draw_rect(rect, &fill);
+
         canvas.translate((rect.left(), rect.top()));
 
         // Now in rect-local space. Apply scroll.

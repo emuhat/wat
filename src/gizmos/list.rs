@@ -22,12 +22,21 @@ const LEVEL_TRANSITION_TIME: f32 = 0.25;
 
 pub trait ListDataTrait {
     fn len(&self) -> usize;
-    fn render(
+    /// Render the row at `index` into `rect` (in the canvas' current
+    /// translated coord space — caller has already positioned `rect` for
+    /// the row, no extra translate needed).
+    ///
+    /// `selection_alpha` tracks the 0 → 255 → 0 envelope from the shared
+    /// `ScrollController` selection FSM (same value `GridDataTrait` sees).
+    /// Data sources can blend text / icon colors against it to signal the
+    /// press state.
+    fn render_item(
         &self,
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
-        start_index: usize,
-        end_index: usize,
+        index: usize,
+        rect: &skia_safe::Rect,
+        selection_alpha: u8,
     );
     fn item_height(&self, index: usize) -> f32;
     fn header_text(&self) -> &str {
@@ -91,9 +100,18 @@ struct BackButtonStuff {
 
 pub struct ListGizmo {
     pub text_color: WatColor,
+    /// Target text color when an item is selected. Data sources blend
+    /// between `text_color` and this one by the selection alpha (see
+    /// `blend::blend_rgb`). Defaults to white.
+    pub pressed_text_color: WatColor,
     pub primary_font_index: Option<usize>,
     pub secondary_font_index: Option<usize>,
     header_bg_color: WatColor,
+    background_color: WatColor,
+    /// Row tint drawn behind the selected item during the
+    /// preselect → select → postselect animation. The alpha comes from
+    /// `SelectionVisual` (0 → 255 → 0 envelope).
+    selected_color: WatColor,
     scroll: ScrollController,
     header: Option<HeaderInfo>,
     stack: Vec<StackEntry>,
@@ -188,36 +206,38 @@ impl ListGizmo {
         // on screen: its content-space y (`first_y`) plus the scroll offset.
         canvas.translate((0.0, cur_scroll_offset + first_y));
 
-        // First — render all the backgrounds. Walk from first_visible,
-        // accumulating y starting at 0 (the pre-translate puts us at the top
-        // of the first visible item).
+        // Walk from first_visible, accumulating y starting at 0 (the
+        // pre-translate puts us at the top of the first visible item).
+        // For each row: draw the selection tint (if any) behind it, then
+        // hand the row off to the data source with its own rect and
+        // current selection alpha.
         let selection = self.scroll.selection_visual();
+        let sel_base = self.selected_color.resolve(&resources);
         let mut bg_y = 0.0;
         for n in first_visible..last_visible {
             let h = data_source.item_height(n);
-            let color_rect = skia_safe::Rect::from_xywh(0.0, bg_y, rect.width(), h);
+            let row_rect = skia_safe::Rect::from_xywh(0.0, bg_y, rect.width(), h);
 
-            let color = match &selection {
-                SelectionVisual::Preselecting { index, alpha } if *index == n => {
-                    Some(Color::from_argb(*alpha, 0, 0, 255))
-                }
-                SelectionVisual::Selecting { index } if *index == n => Some(Color::BLUE),
-                SelectionVisual::Postselecting { index, alpha } if *index == n => {
-                    Some(Color::from_argb(*alpha, 0, 0, 255))
-                }
-                _ => None,
+            let item_alpha = match &selection {
+                SelectionVisual::Preselecting { index, alpha } if *index == n => *alpha,
+                SelectionVisual::Selecting { index } if *index == n => 255,
+                SelectionVisual::Postselecting { index, alpha } if *index == n => *alpha,
+                _ => 0,
             };
-            if let Some(color) = color {
-                debug_paint.set_color(color);
-                canvas.draw_rect(color_rect, &debug_paint);
+            if item_alpha > 0 {
+                debug_paint.set_color(Color::from_argb(
+                    item_alpha,
+                    sel_base.r(),
+                    sel_base.g(),
+                    sel_base.b(),
+                ));
+                canvas.draw_rect(row_rect, &debug_paint);
             }
+
+            data_source.render_item(canvas, &resources, n, &row_rect, item_alpha);
 
             bg_y += h;
         }
-
-        // Then — render all the actual items. Data source owns its own
-        // per-item y accumulation, starting at 0 (top of first_visible).
-        data_source.render(canvas, &resources, first_visible, last_visible);
 
         canvas.restore();
     }
@@ -324,9 +344,10 @@ impl ListGizmo {
             full_rect.height() - header_height,
         );
 
-        // Default to a white background
+        // Fill the list's content area with the configured background
+        // color (defaults to white — see `apply_props`).
         let mut debug_paint = Paint::default();
-        debug_paint.set_color(Color::WHITE);
+        debug_paint.set_color(self.background_color.resolve(&resources));
         canvas.draw_rect(list_rect, &debug_paint);
 
         let header_rect = Rect::from_xywh(
@@ -415,10 +436,10 @@ impl ListGizmo {
             true,
         );
 
-        // no data -- just fill with a white BG and be done
+        // no data -- just fill with the configured background and be done
         if self.stack.len() == 0 {
             let mut fill_paint = Paint::default();
-            fill_paint.set_color(Color::WHITE);
+            fill_paint.set_color(self.background_color.resolve(&resources));
             canvas.draw_rect(full_rect, &fill_paint);
         }
         // Actual data here -- let that other function do its thing
@@ -432,9 +453,12 @@ impl ListGizmo {
     fn new_empty() -> Self {
         Self {
             text_color: WatColor::from(Color::BLACK),
+            pressed_text_color: WatColor::from(Color::WHITE),
             primary_font_index: None,
             secondary_font_index: None,
             header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
+            background_color: WatColor::from(Color::WHITE),
+            selected_color: WatColor::from(Color::BLUE),
             scroll: ScrollController::new(),
             stack: Vec::with_capacity(5),
             header: None,
@@ -454,12 +478,19 @@ impl ListGizmo {
     ) {
         self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::BLACK));
+        self.pressed_text_color =
+            parse_helpers::get_color_prop(props, "pressed_text_color", resources)
+                .unwrap_or_else(|| WatColor::from(Color::WHITE));
         self.primary_font_index =
             resources.index_from_font_key(get_string_prop(props, "primary_font"));
         self.secondary_font_index =
             resources.index_from_font_key(get_string_prop(props, "secondary_font"));
         self.header_bg_color = parse_helpers::get_color_prop(props, "header_bg_color", resources)
             .unwrap_or_else(|| WatColor::from_name("action_secondary".to_string(), resources));
+        self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::BLUE));
     }
 
     pub fn from_parsed(

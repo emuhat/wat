@@ -1,3 +1,4 @@
+pub mod blend;
 pub mod marquee;
 pub mod scroll;
 pub mod svg;

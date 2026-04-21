@@ -5,18 +5,21 @@ use crate::helpers::svg::LoadedSvg;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use crate::parse_helpers::get_string_prop;
-use skia_safe::{color_filters, BlendMode, Color, Paint};
+use skia_safe::{color_filters, BlendMode, Paint};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Non-interactive SVG icon. Renders the SVG centered in its rect, tinted
-/// with `tint_color`. Unlike Button, it does not participate in hit testing.
+/// Non-interactive SVG icon. Renders the SVG centered in its rect. If
+/// `tint_color` is set, a `SrcIn` color filter recolors the whole SVG with
+/// that color — good for monochrome glyphs. If omitted, the SVG renders
+/// in its native colors (e.g. full-color emojis). Does not participate in
+/// hit testing.
 pub struct IconGizmo {
     icon: Option<String>,
     last_rect: Option<skia_safe::Rect>,
     svg: Option<LoadedSvg>,
-    tint_color: WatColor,
+    tint_color: Option<WatColor>,
 }
 
 impl IconGizmo {
@@ -31,19 +34,23 @@ impl IconGizmo {
         nodevec[myid].render_bg(canvas, resources);
 
         if let Some(svg) = &self.svg {
-            let mut paint = Paint::default();
             let pad_x = ((rect.width() - svg.width) / 2.0).floor();
             let pad_y = ((rect.height() - svg.height) / 2.0).floor();
-            paint.set_color_filter(color_filters::blend(
-                self.tint_color.resolve(resources),
-                BlendMode::SrcIn,
-            ));
-            svg.draw_with_tint(
-                canvas,
-                rect.left() + pad_x,
-                rect.top() + pad_y,
-                Some(&paint),
-            );
+            let x = rect.left() + pad_x;
+            let y = rect.top() + pad_y;
+            match &self.tint_color {
+                Some(tint) => {
+                    let mut paint = Paint::default();
+                    paint.set_color_filter(color_filters::blend(
+                        tint.resolve(resources),
+                        BlendMode::SrcIn,
+                    ));
+                    svg.draw_with_tint(canvas, x, y, Some(&paint));
+                }
+                None => {
+                    svg.draw_with_tint(canvas, x, y, None);
+                }
+            }
         }
     }
 
@@ -52,7 +59,7 @@ impl IconGizmo {
             icon: None,
             last_rect: None,
             svg: None,
-            tint_color: WatColor::from(Color::WHITE),
+            tint_color: None,
         }
     }
 
@@ -61,8 +68,7 @@ impl IconGizmo {
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) {
-        self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources);
 
         let new_icon = get_string_prop(props, "icon");
         let new_rect = parse_helpers::get_rect_prop(props);
