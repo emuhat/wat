@@ -107,6 +107,7 @@ pub struct ListGizmo {
     pub primary_font_index: Option<usize>,
     pub secondary_font_index: Option<usize>,
     header_bg_color: WatColor,
+    header_text_color: WatColor,
     background_color: WatColor,
     /// Row tint drawn behind the selected item during the
     /// preselect → select → postselect animation. The alpha comes from
@@ -253,7 +254,9 @@ impl ListGizmo {
             let entry = &self.stack[stack_index];
             let data_source = &entry.dsh.data_source;
 
-            let paint = Paint::default();
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_color(self.header_text_color.resolve(&resources));
             let primary_font = &resources.get_font_from_index(self.primary_font_index.unwrap());
 
             let metrics = primary_font.metrics().1;
@@ -457,6 +460,7 @@ impl ListGizmo {
             primary_font_index: None,
             secondary_font_index: None,
             header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
+            header_text_color: WatColor::from(Color::BLACK),
             background_color: WatColor::from(Color::WHITE),
             selected_color: WatColor::from(Color::BLUE),
             scroll: ScrollController::new(),
@@ -487,6 +491,9 @@ impl ListGizmo {
             resources.index_from_font_key(get_string_prop(props, "secondary_font"));
         self.header_bg_color = parse_helpers::get_color_prop(props, "header_bg_color", resources)
             .unwrap_or_else(|| WatColor::from_name("action_secondary".to_string(), resources));
+        self.header_text_color =
+            parse_helpers::get_color_prop(props, "header_text_color", resources)
+                .unwrap_or_else(|| WatColor::from(Color::BLACK));
         self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::WHITE));
         self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
