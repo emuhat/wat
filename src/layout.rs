@@ -67,11 +67,12 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
     }
 
     let direction = flex_props.direction;
-    let padding = flex_props.padding;
+    let padding_x = flex_props.padding_x;
+    let padding_y = flex_props.padding_y;
     let gap = flex_props.gap;
 
-    let inner_w = (container_rect.width() - padding * 2.0).max(0.0);
-    let inner_h = (container_rect.height() - padding * 2.0).max(0.0);
+    let inner_w = (container_rect.width() - padding_x * 2.0).max(0.0);
+    let inner_h = (container_rect.height() - padding_y * 2.0).max(0.0);
 
     let main_total = match direction {
         Direction::Row => inner_w,
@@ -195,13 +196,13 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
         let rect = match direction {
             Direction::Row => {
                 let cross = child_info[i].cross.unwrap_or(inner_h);
-                let y_off = padding + ((inner_h - cross) * 0.5).max(0.0);
-                skia_safe::Rect::from_xywh(padding + cursor, y_off, child_main, cross)
+                let y_off = padding_y + ((inner_h - cross) * 0.5).max(0.0);
+                skia_safe::Rect::from_xywh(padding_x + cursor, y_off, child_main, cross)
             }
             Direction::Column => {
                 let cross = child_info[i].cross.unwrap_or(inner_w);
-                let x_off = padding + ((inner_w - cross) * 0.5).max(0.0);
-                skia_safe::Rect::from_xywh(x_off, padding + cursor, cross, child_main)
+                let x_off = padding_x + ((inner_w - cross) * 0.5).max(0.0);
+                skia_safe::Rect::from_xywh(x_off, padding_y + cursor, cross, child_main)
             }
         };
 

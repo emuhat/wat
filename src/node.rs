@@ -28,7 +28,10 @@ pub struct FlexProps {
 #[derive(Debug, Clone)]
 pub struct FlexContainerProps {
     pub direction: Direction,
-    pub padding: f32,
+    /// Horizontal padding (left and right). Defaults to `padding` prop.
+    pub padding_x: f32,
+    /// Vertical padding (top and bottom). Defaults to `padding` prop.
+    pub padding_y: f32,
     pub gap: f32,
 }
 
@@ -115,9 +118,11 @@ impl WatNode {
         direction: Direction,
     ) -> Self {
         let mut node = Self::from_parsed(props, gizmo_node, parent_index, resources);
+        let padding = parse_helpers::get_f32_prop(props, "padding").unwrap_or(0.0);
         node.flex_container = Some(FlexContainerProps {
             direction,
-            padding: parse_helpers::get_f32_prop(props, "padding").unwrap_or(0.0),
+            padding_x: parse_helpers::get_f32_prop(props, "padding_x").unwrap_or(padding),
+            padding_y: parse_helpers::get_f32_prop(props, "padding_y").unwrap_or(padding),
             gap: parse_helpers::get_f32_prop(props, "gap").unwrap_or(0.0),
         });
         node
