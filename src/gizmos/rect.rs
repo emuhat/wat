@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use skia_safe::{Canvas, MaskFilter, Paint, PaintStyle, RRect, Rect};
+use skia_safe::{canvas::SaveLayerRec, image_filters, Canvas, MaskFilter, Paint, PaintStyle, RRect, Rect, TileMode};
 
 pub struct RectGizmo {
     pub color: skia_safe::Color,
@@ -15,6 +15,10 @@ pub struct RectGizmo {
     pub shadow_color: Option<skia_safe::Color>,
     pub shadow_offset: (f32, f32),
     pub shadow_blur: f32,
+    // Frosted-glass: blur whatever's already on the surface within the
+    // rounded-rect shape, tint with `color` (use a translucent value),
+    // then render children inside the layer. `None` = opaque fill.
+    pub backdrop_blur: Option<f32>,
 }
 
 impl RectGizmo {
@@ -51,31 +55,74 @@ impl RectGizmo {
             canvas.draw_rrect(shadow_rrect, &shadow_paint);
         }
 
-        // Fill
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        paint.set_style(PaintStyle::Fill);
-        paint.set_color(self.color);
-        canvas.draw_rrect(rrect, &paint);
-
-        // Border
-        if let Some(bc) = self.border_color {
-            paint.set_style(PaintStyle::Stroke);
-            paint.set_stroke_width(self.border_width);
-            paint.set_color(bc);
-            canvas.draw_rrect(rrect, &paint);
-        }
-
-        // Clip children to the rounded rect and render
         let me = &nodevec[myid];
-        if !me.child_indices.is_empty() {
+        let blur_filter = self.backdrop_blur.and_then(|sigma| {
+            image_filters::blur((sigma, sigma), TileMode::Clamp, None, image_filters::CropRect::default())
+        });
+
+        if let Some(filter) = blur_filter.as_ref() {
+            // AA-clip first so the layer (and its blurred backdrop) is shaped
+            // to the rounded rect; the layer captures the parent surface
+            // pixels through that clip and runs them through `filter`.
             canvas.save();
             canvas.clip_rrect(rrect, skia_safe::ClipOp::Intersect, true);
-            canvas.translate((rect.left(), rect.top()));
-            for cindex in &me.child_indices {
-                nodevec[*cindex].gizmo_node.render(nodevec, *cindex, canvas, resources);
+            canvas.save_layer(&SaveLayerRec::default().backdrop(filter));
+
+            // Tint over the blurred backdrop. Use a translucent `color` for
+            // the frosted-glass look; opaque hides the blur.
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_style(PaintStyle::Fill);
+            paint.set_color(self.color);
+            canvas.draw_rect(skia_rect, &paint);
+
+            if !me.child_indices.is_empty() {
+                canvas.save();
+                canvas.translate((rect.left(), rect.top()));
+                for cindex in &me.child_indices {
+                    nodevec[*cindex].gizmo_node.render(nodevec, *cindex, canvas, resources);
+                }
+                canvas.restore();
             }
-            canvas.restore();
+
+            canvas.restore(); // save_layer
+            canvas.restore(); // clip_rrect
+
+            // Border last, unclipped, so the stroke spans the AA edge cleanly.
+            if let Some(bc) = self.border_color {
+                let mut paint = Paint::default();
+                paint.set_anti_alias(true);
+                paint.set_style(PaintStyle::Stroke);
+                paint.set_stroke_width(self.border_width);
+                paint.set_color(bc);
+                canvas.draw_rrect(rrect, &paint);
+            }
+        } else {
+            // Fill
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_style(PaintStyle::Fill);
+            paint.set_color(self.color);
+            canvas.draw_rrect(rrect, &paint);
+
+            // Border
+            if let Some(bc) = self.border_color {
+                paint.set_style(PaintStyle::Stroke);
+                paint.set_stroke_width(self.border_width);
+                paint.set_color(bc);
+                canvas.draw_rrect(rrect, &paint);
+            }
+
+            // Clip children to the rounded rect and render
+            if !me.child_indices.is_empty() {
+                canvas.save();
+                canvas.clip_rrect(rrect, skia_safe::ClipOp::Intersect, true);
+                canvas.translate((rect.left(), rect.top()));
+                for cindex in &me.child_indices {
+                    nodevec[*cindex].gizmo_node.render(nodevec, *cindex, canvas, resources);
+                }
+                canvas.restore();
+            }
         }
     }
 
@@ -123,6 +170,7 @@ impl RectGizmo {
             shadow_color: None,
             shadow_offset: (0.0, 4.0),
             shadow_blur: 8.0,
+            backdrop_blur: None,
         }
     }
 
@@ -144,6 +192,7 @@ impl RectGizmo {
             parse_helpers::get_f32_prop(props, "shadow_y").unwrap_or(4.0),
         );
         self.shadow_blur = parse_helpers::get_f32_prop(props, "shadow_blur").unwrap_or(8.0);
+        self.backdrop_blur = parse_helpers::get_f32_prop(props, "backdrop_blur");
     }
 
     pub fn from_parsed(
