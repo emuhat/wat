@@ -1,7 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
 use crate::color::WatColor;
-use crate::helpers::svg::LoadedSvg;
 use crate::helpers::transition::Transition;
 use crate::node::WatNode;
 use crate::parse_helpers;
@@ -15,6 +14,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 const PRESSED_ANIMATION_DURATION: f32 = 0.25;
+
+// Fraction of the rect's smaller dimension the icon SVG occupies. Matches
+// the historical `scalar = 0.6` argument once baked into LoadedSvg::from_file.
+const ICON_SCALE: f32 = 0.6;
 
 enum ButtonShape {
     RoundedRect,
@@ -37,13 +40,10 @@ pub struct ButtonGizmo {
     tint_color: WatColor,
     shape: ButtonShape,
     on_pressed: Option<Box<dyn FnMut()>>,
-    svg: Option<LoadedSvg>,
-    /// Icon path last used to load `svg`. Used by `apply_props` to skip
-    /// SVG reloads when the prop hasn't changed.
+    /// Optional SVG icon path. Resolved through `Resources::svg_cache` at
+    /// render time — the gizmo never holds the decoded image itself, so
+    /// changing the icon (`set_icon`) is just a string swap.
     icon: Option<String>,
-    /// Rect last used to decode `svg` at its target dimensions. If a
-    /// subsequent `apply_props` sees a different rect, the SVG is reloaded.
-    last_icon_rect: Option<skia_safe::Rect>,
     transition: Option<Transition>,
     shadow_offset_x: f32,
     shadow_offset_y: f32,
@@ -70,9 +70,7 @@ impl ButtonGizmo {
             tint_color: WatColor::from(Color::WHITE),
             shape: ButtonShape::RoundedRect,
             on_pressed: None,
-            svg: None,
             icon: None,
-            last_icon_rect: None,
             transition: None,
             shadow_offset_x: 0.0,
             shadow_offset_y: 0.0,
@@ -83,8 +81,7 @@ impl ButtonGizmo {
     }
 
     /// Apply immutable prop fields from a fresh props map. Preserved runtime
-    /// state: `pressed`, `transition`, `on_pressed`. SVG is lazily (re)loaded
-    /// only when `icon` or the Lua-declared rect changes.
+    /// state: `pressed`, `transition`, `on_pressed`.
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
@@ -117,21 +114,7 @@ impl ButtonGizmo {
             _ => ButtonShape::RoundedRect,
         };
 
-        // SVG icon load — only when icon path or rect changes.
-        let new_icon = get_string_prop(props, "icon");
-        let new_rect = parse_helpers::get_rect_prop(props);
-        if new_icon != self.icon || new_rect != self.last_icon_rect {
-            self.icon = new_icon.clone();
-            self.last_icon_rect = new_rect;
-            self.svg = None;
-            if let (Some(rect), Some(svgfile)) = (new_rect, new_icon) {
-                let tw = rect.width() as u32;
-                let th = rect.height() as u32;
-                if let Ok(icon) = LoadedSvg::from_file(&svgfile, tw, th, 0.6) {
-                    self.svg = Some(icon);
-                }
-            }
-        }
+        self.icon = get_string_prop(props, "icon");
     }
 
     pub fn from_parsed(
@@ -143,49 +126,17 @@ impl ButtonGizmo {
         Rc::new(RefCell::new(g))
     }
 
-    /// Load (or reload) the icon SVG sized to `rect`. Used after layout for
-    /// buttons whose rect comes from flex rather than a Lua `rect = {...}` prop.
-    pub fn ensure_icon_loaded(&mut self, rect: skia_safe::Rect) {
-        let icon = match self.icon.clone() {
-            Some(i) => i,
-            None => return,
-        };
-        let tw = rect.width() as u32;
-        let th = rect.height() as u32;
-        if tw == 0 || th == 0 {
-            return;
-        }
-        if self.svg.is_some() && self.last_icon_rect == Some(rect) {
-            return;
-        }
-        if let Ok(svg) = LoadedSvg::from_file(&icon, tw, th, 0.6) {
-            self.svg = Some(svg);
-            self.last_icon_rect = Some(rect);
-        }
-    }
-
     /// Variant used by callers (notably `ListGizmo`'s back button) that own
     /// their button's rect externally rather than via a Lua `rect = {...}`
-    /// prop. After running normal `apply_props`, if the SVG didn't get loaded
-    /// via the props-rect path, retry using the explicit `opt_rect`.
+    /// prop. The render path resolves the icon through the SVG cache using
+    /// whatever rect is current, so the `opt_rect` argument is no longer
+    /// required for sizing — kept for API compatibility.
     pub fn from_parsed_with_rect(
         props: &HashMap<String, PropType>,
         resources: &Resources,
-        opt_rect: Option<skia_safe::Rect>,
+        _opt_rect: Option<skia_safe::Rect>,
     ) -> Rc<RefCell<ButtonGizmo>> {
-        let mut g = Self::new_empty();
-        g.apply_props(props, resources);
-        if g.svg.is_none() {
-            if let (Some(rect), Some(svgfile)) = (opt_rect, get_string_prop(props, "icon")) {
-                let tw = rect.width() as u32;
-                let th = rect.height() as u32;
-                if let Ok(icon) = LoadedSvg::from_file(&svgfile, tw, th, 0.6) {
-                    g.svg = Some(icon);
-                    g.last_icon_rect = Some(rect);
-                }
-            }
-        }
-        Rc::new(RefCell::new(g))
+        Self::from_parsed(props, resources)
     }
 
     fn draw_circle(
@@ -352,24 +303,27 @@ impl ButtonGizmo {
             ButtonShape::RoundedRect => self.draw_rounded_rect(&rect, canvas, &resources),
         }
 
-        if let Some(svg) = &self.svg {
-            let mut paint = Paint::default();
+        if let Some(path) = self.icon.as_deref() {
+            let tw = (rect.width() * ICON_SCALE) as u32;
+            let th = (rect.height() * ICON_SCALE) as u32;
+            if tw > 0 && th > 0 {
+                if let Some(svg) = resources.svg_cache.borrow_mut().get(path, tw, th) {
+                    let mut paint = Paint::default();
+                    paint.set_color_filter(color_filters::blend(
+                        self.tint_color.resolve(&resources),
+                        BlendMode::SrcIn,
+                    ));
 
-            let pad_x = ((rect.width() - svg.width) / 2.0).floor();
-            let pad_y = ((rect.height() - svg.height) / 2.0).floor();
-
-            // Apply tint as color filter
-            paint.set_color_filter(color_filters::blend(
-                self.tint_color.resolve(&resources),
-                BlendMode::SrcIn,
-            ));
-
-            svg.draw_with_tint(
-                canvas,
-                rect.left() + pad_x,
-                rect.top() + pad_y,
-                Some(&paint),
-            );
+                    let pad_x = ((rect.width() - svg.width) / 2.0).floor();
+                    let pad_y = ((rect.height() - svg.height) / 2.0).floor();
+                    svg.draw_with_tint(
+                        canvas,
+                        rect.left() + pad_x,
+                        rect.top() + pad_y,
+                        Some(&paint),
+                    );
+                }
+            }
         }
 
         if self.active {
@@ -500,25 +454,15 @@ impl ButtonGizmo {
         }
     }
 
-    /// Swap the button's icon at runtime. Reloads the SVG eagerly using
-    /// the rect cached during the last prop apply, so the new icon
-    /// appears on the next render.
+    /// Swap the button's icon at runtime. The decoded image comes from the
+    /// shared SVG cache on the next render — first frame after the swap may
+    /// render without an icon if it's a cache miss.
     pub fn set_icon(&mut self, icon: &str) {
         let new_icon = Some(icon.to_string());
         if self.icon == new_icon {
             return;
         }
-        self.icon = new_icon.clone();
-        self.svg = None;
-        if let (Some(rect), Some(svgfile)) = (self.last_icon_rect, new_icon) {
-            let tw = rect.width() as u32;
-            let th = rect.height() as u32;
-            if tw > 0 && th > 0 {
-                if let Ok(svg) = LoadedSvg::from_file(&svgfile, tw, th, 0.6) {
-                    self.svg = Some(svg);
-                }
-            }
-        }
+        self.icon = new_icon;
     }
 
     /// Cancel an in-progress grab without firing the click callback. Used
