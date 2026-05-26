@@ -3,18 +3,27 @@ use crate::base::Resources;
 use crate::color::WatColor;
 use crate::node::WatNode;
 use crate::parse_helpers;
-use skia_safe::CubicResampler;
 use skia_safe::PaintStyle;
-use skia_safe::Point;
-use skia_safe::{ClipOp, RRect};
-use skia_safe::{Color, MaskFilter, Paint};
+use skia_safe::{ClipOp, RRect, Rect};
+use skia_safe::{Color, Paint};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use tokio::sync::oneshot;
 
-use skia_safe::{AlphaType, ColorType, Data, Image, ImageInfo, SamplingOptions};
+use skia_safe::{
+    AlphaType, ColorType, Data, FilterMode, Image, ImageInfo, MipmapMode, SamplingOptions,
+};
+
+/// Gaussian sigma for the album-art drop shadow.
+const SHADOW_SIGMA: f32 = 10.0;
+
+/// How much larger than its on-screen rect we keep the decoded image, so it
+/// stays crisp on hi-dpi displays (the canvas is scaled by the device pixel
+/// ratio at draw time). Capped to bound memory; the final fit to the rect
+/// happens at render with mipmapped sampling.
+const SOURCE_OVERSAMPLE: f32 = 3.0;
 
 pub async fn load_and_scale_image(
     source: String,
@@ -40,29 +49,32 @@ pub fn decode_and_scale(
         }
     };
     let (w, h) = decoded.dimensions();
-    let pixels = decoded.into_raw();
 
-    let src_info = ImageInfo::new(
+    // Downscale (high quality, Lanczos3) to a cap a few times the on-screen
+    // size; never upscale a smaller source. We deliberately keep it larger
+    // than the rect so render-time sampling has detail to work with on hi-dpi.
+    let cap = ((target_width.max(target_height) * SOURCE_OVERSAMPLE).ceil() as u32).max(1);
+    let scaled = if w.max(h) > cap {
+        let (nw, nh) = if w >= h {
+            (cap, (cap as f32 * h as f32 / w as f32).round().max(1.0) as u32)
+        } else {
+            ((cap as f32 * w as f32 / h as f32).round().max(1.0) as u32, cap)
+        };
+        image::imageops::resize(&decoded, nw, nh, image::imageops::FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+
+    let (w, h) = scaled.dimensions();
+    let pixels = scaled.into_raw();
+    let info = ImageInfo::new(
         (w as i32, h as i32),
         ColorType::RGBA8888,
         AlphaType::Unpremul,
         None,
     );
-    let skia_data = Data::new_copy(&pixels);
-    let image =
-        skia_safe::images::raster_from_data(&src_info, skia_data, (w * 4) as usize)?;
-
-    let target_info = ImageInfo::new(
-        (target_width as i32, target_height as i32),
-        ColorType::RGBA8888,
-        AlphaType::Premul,
-        None,
-    );
-
-    image.make_scaled(
-        &target_info,
-        SamplingOptions::from(CubicResampler::mitchell()),
-    )
+    let data = Data::new_copy(&pixels);
+    skia_safe::images::raster_from_data(&info, data, (w * 4) as usize)
 }
 
 pub struct ImageGizmo {
@@ -92,23 +104,40 @@ impl ImageGizmo {
         let rrect = RRect::new_rect_xy(rect, corner_radius_x, corner_radius_y);
 
         if let Some(image) = &self.image {
-            // non-rounded version
-            // canvas.draw_image(image, Point::new(rect.left(), rect.top()), None);
+            // The decoded image is kept larger than the rect; scale it down to
+            // the rect here so the draw happens at the canvas's device
+            // resolution (crisp on hi-dpi). Mipmapped sampling keeps the
+            // downscale alias-free.
+            let dst = Rect::from_xywh(rect.left(), rect.top(), rect.width(), rect.height());
+            let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
 
-            // Draw the drop shadow
+            // Silhouette drop shadow: render *only* the shadow, shaped by the
+            // image's own alpha. For an opaque cover this is the whole tile (a
+            // soft halo, as before); for a semi-transparent PNG the shadow
+            // follows the artwork instead of putting a rectangle behind it.
+            // Offset 0 keeps the symmetric-halo look; the blur does the rest.
             let mut shadow_paint = Paint::default();
-            shadow_paint.set_color(self.shadow_color.resolve(&resources));
             shadow_paint.set_anti_alias(true);
-            shadow_paint.set_mask_filter(MaskFilter::blur(
-                skia_safe::BlurStyle::Normal,
-                10.0,
+            if let Some(shadow) = skia_safe::image_filters::drop_shadow_only(
+                (0.0, 0.0),
+                (SHADOW_SIGMA, SHADOW_SIGMA),
+                self.shadow_color.resolve(&resources),
                 None,
-            ));
-            canvas.draw_rrect(rrect, &shadow_paint);
+                None,
+                skia_safe::image_filters::CropRect::NO_CROP_RECT,
+            ) {
+                shadow_paint.set_image_filter(shadow);
+                canvas.draw_image_rect_with_sampling_options(
+                    image, None, dst, sampling, &shadow_paint,
+                );
+            }
 
+            // Actual artwork, clipped to the rounded rect.
+            let mut img_paint = Paint::default();
+            img_paint.set_anti_alias(true);
             canvas.save();
             canvas.clip_rrect(rrect, ClipOp::Intersect, true);
-            canvas.draw_image(image, Point::new(rect.left(), rect.top()), None);
+            canvas.draw_image_rect_with_sampling_options(image, None, dst, sampling, &img_paint);
             canvas.restore();
         } else {
             // Outline (stroke) on top
