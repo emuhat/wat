@@ -9,9 +9,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-// TEMP diagnostic: rate-limit the [grid] render log to ~2/sec so we can see
-// numbers regardless of how slow a frame is. Restore the 5ms threshold once
-// the print path is confirmed.
+// Diagnostic [grid] render timing, gated behind `render_debug_enabled()`
+// (WAT_SCROLL_DEBUG / neptune --stats). Rate-limited to ~2/sec so the log stays
+// readable while still reflecting live frame costs.
 thread_local! {
     static LAST_GRID_LOG: std::cell::Cell<Option<std::time::Instant>> =
         std::cell::Cell::new(None);
@@ -364,27 +364,31 @@ impl GridGizmo {
             self.scroll.last_scroll_activity(),
         );
 
-        let total = t_total.elapsed();
-        let should_log = LAST_GRID_LOG.with(|c| {
-            let now = std::time::Instant::now();
-            match c.get() {
-                Some(last) if now.duration_since(last) < std::time::Duration::from_millis(500) => {
-                    false
+        if crate::helpers::render_debug_enabled() {
+            let total = t_total.elapsed();
+            let should_log = LAST_GRID_LOG.with(|c| {
+                let now = std::time::Instant::now();
+                match c.get() {
+                    Some(last)
+                        if now.duration_since(last) < std::time::Duration::from_millis(500) =>
+                    {
+                        false
+                    }
+                    _ => {
+                        c.set(Some(now));
+                        true
+                    }
                 }
-                _ => {
-                    c.set(Some(now));
-                    true
-                }
+            });
+            if should_log {
+                println!(
+                    "[grid] render: total={:.1}ms ensure_layout={:.1}ms render_cell_sum={:.1}ms cells={}",
+                    total.as_secs_f64() * 1000.0,
+                    ensure_elapsed.as_secs_f64() * 1000.0,
+                    render_cell_total.as_secs_f64() * 1000.0,
+                    cell_count,
+                );
             }
-        });
-        if should_log {
-            println!(
-                "[grid] render: total={:.1}ms ensure_layout={:.1}ms render_cell_sum={:.1}ms cells={}",
-                total.as_secs_f64() * 1000.0,
-                ensure_elapsed.as_secs_f64() * 1000.0,
-                render_cell_total.as_secs_f64() * 1000.0,
-                cell_count,
-            );
         }
     }
 

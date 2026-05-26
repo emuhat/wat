@@ -20,9 +20,9 @@ use std::rc::Rc;
 
 const LEVEL_TRANSITION_TIME: f32 = 0.25;
 
-// TEMP diagnostic: rate-limit the [list] render log to ~2/sec so we can see
-// numbers regardless of how slow a frame is. Restore the 5ms threshold once
-// the print path is confirmed.
+// Diagnostic [list] render timing, gated behind `render_debug_enabled()`
+// (WAT_SCROLL_DEBUG / neptune --stats). Rate-limited to ~2/sec so the log stays
+// readable while still reflecting live frame costs.
 thread_local! {
     static LAST_LIST_LOG: std::cell::Cell<Option<std::time::Instant>> =
         std::cell::Cell::new(None);
@@ -258,27 +258,31 @@ impl ListGizmo {
 
         canvas.restore();
 
-        let total = t_total.elapsed();
-        let should_log = LAST_LIST_LOG.with(|c| {
-            let now = std::time::Instant::now();
-            match c.get() {
-                Some(last) if now.duration_since(last) < std::time::Duration::from_millis(500) => {
-                    false
+        if crate::helpers::render_debug_enabled() {
+            let total = t_total.elapsed();
+            let should_log = LAST_LIST_LOG.with(|c| {
+                let now = std::time::Instant::now();
+                match c.get() {
+                    Some(last)
+                        if now.duration_since(last) < std::time::Duration::from_millis(500) =>
+                    {
+                        false
+                    }
+                    _ => {
+                        c.set(Some(now));
+                        true
+                    }
                 }
-                _ => {
-                    c.set(Some(now));
-                    true
-                }
+            });
+            if should_log {
+                println!(
+                    "[list] render: total={:.1}ms ensure_layout={:.1}ms render_item_sum={:.1}ms items={}",
+                    total.as_secs_f64() * 1000.0,
+                    ensure_elapsed.as_secs_f64() * 1000.0,
+                    render_item_total.as_secs_f64() * 1000.0,
+                    item_count,
+                );
             }
-        });
-        if should_log {
-            println!(
-                "[list] render: total={:.1}ms ensure_layout={:.1}ms render_item_sum={:.1}ms items={}",
-                total.as_secs_f64() * 1000.0,
-                ensure_elapsed.as_secs_f64() * 1000.0,
-                render_item_total.as_secs_f64() * 1000.0,
-                item_count,
-            );
         }
     }
 
@@ -316,7 +320,7 @@ impl ListGizmo {
                         &canvas,
                         &resources,
                     );
-                    xoff += 50.0;
+                    xoff += 60.0;
                 }
             }
 
@@ -551,7 +555,7 @@ impl ListGizmo {
         if parse_helpers::get_bool_prop(props, "header").unwrap_or(false) {
             // Setup the header
             {
-                list_gizmo.borrow_mut().header = Some(HeaderInfo { height: 65.0 });
+                list_gizmo.borrow_mut().header = Some(HeaderInfo { height: 84.0 });
             }
 
             // Back button properties
@@ -568,7 +572,9 @@ impl ListGizmo {
             let list_rect = parse_helpers::get_rect_prop(props);
 
             // Back button
-            let bb_rect = Rect::from_xywh(15.0, 15.0, 55.0, 55.0);
+            // Centered vertically in the 84px header ((84-60)/2 = 12) with a
+            // bigger tap target than the old 55px button.
+            let bb_rect = Rect::from_xywh(12.0, 12.0, 60.0, 60.0);
             let bb = ButtonGizmo::from_parsed_with_rect(
                 &button_props,
                 &resources,
