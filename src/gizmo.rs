@@ -169,11 +169,11 @@ impl Gizmo {
         }
 
         // Fallback: if the gizmo had nothing to grab but this node is marked
-        // tappable via `opens` or `closes` on the WatNode itself, claim the
-        // grab here. This lets non-interactive container gizmos (Rect, Frame)
-        // act as modal triggers.
+        // tappable via `opens`, `closes`, or `url` on the WatNode itself,
+        // claim the grab here. This lets non-interactive container gizmos
+        // (Rect, Frame) act as modal triggers or url launchers.
         let node = &nodevec[myid];
-        if node.opens.is_some() || node.closes {
+        if node.opens.is_some() || node.closes || node.url.is_some() {
             return Some(myid);
         }
         None

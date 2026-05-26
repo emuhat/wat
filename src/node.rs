@@ -52,6 +52,9 @@ pub struct WatNode {
     /// JSON payload carried with the modal push. Owned by Rust; mirrored
     /// into Lua as `data._modals[*].payload` on subsequent frames.
     pub payload: Option<serde_json::Value>,
+    /// External URL (e.g. `geo:lat,lon`, `https://…`) to surface to the host
+    /// when this node is tapped. The host is responsible for dispatching it.
+    pub url: Option<String>,
     /// If true, tapping this node pops the top of the modal stack.
     pub closes: bool,
     /// If true, this node is absolutely positioned: its parent's flex layout
@@ -104,6 +107,7 @@ impl WatNode {
             flex_props,
             opens: parse_helpers::get_string_prop(props, "opens"),
             payload: None,
+            url: parse_helpers::get_string_prop(props, "url"),
             closes: parse_helpers::get_bool_prop(props, "closes").unwrap_or(false),
             absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
             hidden: parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false),
