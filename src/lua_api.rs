@@ -514,6 +514,7 @@ const BUILDERS: &[(&str, &str)] = &[
     ("row", "row_gizmo"),
     ("column", "column_gizmo"),
     ("button", "button_gizmo"),
+    ("checkbox", "checkbox_gizmo"),
     ("slider", "slider_gizmo"),
     ("label", "label_gizmo"),
     ("list", "list_gizmo"),

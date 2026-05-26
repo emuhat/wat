@@ -1,4 +1,5 @@
 pub mod button;
+pub mod checkbox;
 pub mod dummy;
 pub mod frame;
 pub mod graph;

@@ -12,6 +12,7 @@ use skia_safe::{Color, MaskFilter, Paint, Point, RRect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 const PRESSED_ANIMATION_DURATION: f32 = 0.25;
 
@@ -40,6 +41,16 @@ pub struct ButtonGizmo {
     tint_color: WatColor,
     shape: ButtonShape,
     on_pressed: Option<Box<dyn FnMut()>>,
+    /// Optional long-press callback. Fires once, from `update`, after the
+    /// button has been held continuously for `long_press_secs`. A completed
+    /// long-press suppresses the normal `on_pressed` click on release.
+    on_long_press: Option<Box<dyn FnMut()>>,
+    long_press_secs: f32,
+    /// When the current press began. Armed in `find_grab` (re-armed if the
+    /// finger drifts off and back in `grab_moved_with_rect`), cleared on
+    /// release/cancel. `None` whenever the button isn't being held.
+    pressed_at: Option<Instant>,
+    long_press_fired: bool,
     /// Optional SVG icon path. Resolved through `Resources::svg_cache` at
     /// render time — the gizmo never holds the decoded image itself, so
     /// changing the icon (`set_icon`) is just a string swap.
@@ -50,6 +61,9 @@ pub struct ButtonGizmo {
     shadow_blur_radius: f32,
     shadow_color: WatColor,
     pressed_color: WatColor,
+    /// Optional rounded-rect border stroke. `None` = no border.
+    border_color: Option<WatColor>,
+    border_width: f32,
 }
 
 impl ButtonGizmo {
@@ -70,6 +84,10 @@ impl ButtonGizmo {
             tint_color: WatColor::from(Color::WHITE),
             shape: ButtonShape::RoundedRect,
             on_pressed: None,
+            on_long_press: None,
+            long_press_secs: 0.5,
+            pressed_at: None,
+            long_press_fired: false,
             icon: None,
             transition: None,
             shadow_offset_x: 0.0,
@@ -77,6 +95,8 @@ impl ButtonGizmo {
             shadow_blur_radius: 4.0,
             shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
             pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
+            border_color: None,
+            border_width: 2.0,
         }
     }
 
@@ -109,6 +129,8 @@ impl ButtonGizmo {
         self.shadow = parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false);
         self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
             .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
+        self.border_color = parse_helpers::get_color_prop(props, "border_color", resources);
+        self.border_width = parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0);
         self.shape = match get_string_prop(props, "shape").as_deref() {
             Some("circle") => ButtonShape::Circle,
             _ => ButtonShape::RoundedRect,
@@ -260,6 +282,16 @@ impl ButtonGizmo {
             });
             canvas.draw_rrect(rrect, &rect_paint);
         }
+
+        // Optional border stroke around the rounded rect.
+        if let Some(border_color) = &self.border_color {
+            let mut stroke_paint = Paint::default();
+            stroke_paint.set_anti_alias(true);
+            stroke_paint.set_style(skia_safe::PaintStyle::Stroke);
+            stroke_paint.set_stroke_width(self.border_width);
+            stroke_paint.set_color(border_color.resolve(&resources));
+            canvas.draw_rrect(rrect, &stroke_paint);
+        }
     }
 
     pub fn set_on_pressed<F>(&mut self, f: F)
@@ -267,6 +299,17 @@ impl ButtonGizmo {
         F: FnMut() + 'static,
     {
         self.on_pressed = Some(Box::new(f));
+    }
+
+    /// Wire a long-press handler. `secs` is how long the button must be held
+    /// before `callback` fires (once per press). Holding past the threshold
+    /// suppresses the normal click on release.
+    pub fn set_on_long_press<F>(&mut self, secs: f32, f: F)
+    where
+        F: FnMut() + 'static,
+    {
+        self.long_press_secs = secs;
+        self.on_long_press = Some(Box::new(f));
     }
 
     #[allow(dead_code)]
@@ -404,6 +447,21 @@ impl ButtonGizmo {
         if done {
             self.transition = None;
         }
+
+        // Long-press: once held past the threshold, fire the callback exactly
+        // once. `long_press_fired` both prevents re-firing and tells `ungrab`
+        // to swallow the click on release. Set the flag before invoking the
+        // callback so a re-entrant call sees the press as already consumed.
+        if self.pressed && !self.long_press_fired {
+            if let Some(at) = self.pressed_at {
+                if at.elapsed().as_secs_f32() >= self.long_press_secs {
+                    self.long_press_fired = true;
+                    if let Some(cb) = self.on_long_press.as_mut() {
+                        cb();
+                    }
+                }
+            }
+        }
     }
 
     /// Returns true if this release constituted a legitimate click — i.e.
@@ -411,8 +469,10 @@ impl ButtonGizmo {
     /// Returns false if the user moved off the button before releasing
     /// (in which case `grab_moved_with_rect` had already cleared `pressed`).
     pub fn ungrab(&mut self) -> bool {
-        let was_pressed = self.pressed;
-        if self.pressed {
+        // A completed long-press swallows the click — the user's intent was
+        // the hold, not a tap.
+        let fire_click = self.pressed && !self.long_press_fired;
+        if fire_click {
             if let Some(pressed_callback) = &mut self.on_pressed {
                 pressed_callback();
             }
@@ -426,7 +486,9 @@ impl ButtonGizmo {
         };
 
         self.pressed = false;
-        was_pressed
+        self.pressed_at = None;
+        self.long_press_fired = false;
+        fire_click
     }
 
     pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
@@ -435,6 +497,13 @@ impl ButtonGizmo {
         }
         self.pressed = !self.pressed;
         self.transition = Some(Transition::new(true, PRESSED_ANIMATION_DURATION));
+        // Arm (or disarm) the long-press timer for this press.
+        if self.pressed {
+            self.pressed_at = Some(Instant::now());
+            self.long_press_fired = false;
+        } else {
+            self.pressed_at = None;
+        }
         Some(myid)
     }
 
@@ -475,6 +544,8 @@ impl ButtonGizmo {
             self.transition = None;
         }
         self.pressed = false;
+        self.pressed_at = None;
+        self.long_press_fired = false;
     }
 
     pub fn grab_moved_with_rect(&mut self, rect: &skia_safe::Rect, pt: skia_safe::Point) {
@@ -489,7 +560,16 @@ impl ButtonGizmo {
         );
 
         // keep the button pressed if it's within the expanded rect
-        self.pressed = expanded_rect.contains(pt);
+        let now_pressed = expanded_rect.contains(pt);
+        // Re-arm the long-press timer when the finger re-enters the button,
+        // and disarm it whenever the finger drifts off.
+        if now_pressed && !self.pressed {
+            self.pressed_at = Some(Instant::now());
+            self.long_press_fired = false;
+        } else if !now_pressed {
+            self.pressed_at = None;
+        }
+        self.pressed = now_pressed;
     }
 
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {

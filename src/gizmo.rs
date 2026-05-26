@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use crate::base::PropType;
 use crate::gizmos::button::ButtonGizmo;
+use crate::gizmos::checkbox::CheckboxGizmo;
 use crate::gizmos::dummy::DummyGizmo;
 use crate::gizmos::frame::FrameGizmo;
 use crate::gizmos::graph::GraphGizmo;
@@ -28,6 +29,7 @@ fn starts_with_underscore(s: &str) -> bool {
 
 pub enum Gizmo {
     Button(Rc<RefCell<ButtonGizmo>>),
+    Checkbox(Rc<RefCell<CheckboxGizmo>>),
     Dummy(Rc<RefCell<DummyGizmo>>),
     Frame(Rc<RefCell<FrameGizmo>>),
     Graph(Rc<RefCell<GraphGizmo>>),
@@ -59,6 +61,7 @@ impl Gizmo {
         }
         match self {
             Gizmo::Button(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::Checkbox(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Dummy(_rc) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Graph(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
@@ -93,6 +96,8 @@ impl Gizmo {
             Gizmo::Rect(rc) => rc.borrow().update(nodevec, myid),
             Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) | Gizmo::Slider(_) => {}
             Gizmo::Graph(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) | Gizmo::Icon(_) => {}
+            // No per-frame work: state changes only on tap.
+            Gizmo::Checkbox(_) => {}
         }
     }
 
@@ -103,6 +108,7 @@ impl Gizmo {
     pub fn cancel_grab(&self) {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().cancel_grab(),
+            Gizmo::Checkbox(rc) => rc.borrow_mut().cancel_grab(),
             Gizmo::Slider(rc) => {
                 // Sliders track press state but have no cancel semantics
                 // beyond clearing it; their value stays where it is.
@@ -119,6 +125,7 @@ impl Gizmo {
     pub fn ungrab(&self) -> bool {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().ungrab(),
+            Gizmo::Checkbox(rc) => rc.borrow_mut().ungrab(),
             Gizmo::List(rc) => {
                 ListGizmo::ungrab(rc.clone());
                 true
@@ -154,6 +161,7 @@ impl Gizmo {
         // recurse into children).
         let by_gizmo = match self {
             Gizmo::Button(rc) => rc.borrow_mut().find_grab(myid),
+            Gizmo::Checkbox(rc) => rc.borrow_mut().find_grab(myid),
             Gizmo::List(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Grid(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().find_grab(nodevec, myid, pt),
@@ -182,6 +190,7 @@ impl Gizmo {
     pub fn grab_moved(&self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
+            Gizmo::Checkbox(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::List(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::Grid(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
@@ -195,6 +204,7 @@ impl Gizmo {
     pub fn type_str(&self) -> &'static str {
         match self {
             Gizmo::Button(_) => "button_gizmo",
+            Gizmo::Checkbox(_) => "checkbox_gizmo",
             Gizmo::Dummy(_) => "_dummy",
             Gizmo::Frame(_) => "frame_gizmo",
             Gizmo::Row(_) => "row_gizmo",
@@ -224,6 +234,7 @@ impl Gizmo {
     ) {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::Checkbox(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Dummy(_) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
                 rc.borrow_mut().apply_props(props, resources)
@@ -261,6 +272,9 @@ impl Gizmo {
                 "list_gizmo" => Gizmo::List(ListGizmo::from_parsed(&props_map, &resources)),
                 "slider_gizmo" => Gizmo::Slider(SliderGizmo::from_parsed(&props_map, &resources)),
                 "button_gizmo" => Gizmo::Button(ButtonGizmo::from_parsed(&props_map, &resources)),
+                "checkbox_gizmo" => {
+                    Gizmo::Checkbox(CheckboxGizmo::from_parsed(&props_map, &resources))
+                }
                 "switcher_gizmo" => Gizmo::Switcher(SwitcherGizmo::from_parsed(&props_map, &resources)),
                 "linear_gradient_gizmo" => {
                     Gizmo::LinearGradient(LinearGradientGizmo::from_parsed(&props_map, &resources))
@@ -299,6 +313,14 @@ impl Gizmo {
             Ok(rc.clone())
         } else {
             Err(anyhow!("Not a Gizmo::Button!"))
+        }
+    }
+
+    pub fn as_checkbox(&self) -> std::result::Result<Rc<RefCell<CheckboxGizmo>>, anyhow::Error> {
+        if let Gizmo::Checkbox(rc) = self {
+            Ok(rc.clone())
+        } else {
+            Err(anyhow!("Not a Gizmo::Checkbox!"))
         }
     }
 
