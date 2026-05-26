@@ -20,6 +20,14 @@ use std::rc::Rc;
 
 const LEVEL_TRANSITION_TIME: f32 = 0.25;
 
+// TEMP diagnostic: rate-limit the [list] render log to ~2/sec so we can see
+// numbers regardless of how slow a frame is. Restore the 5ms threshold once
+// the print path is confirmed.
+thread_local! {
+    static LAST_LIST_LOG: std::cell::Cell<Option<std::time::Instant>> =
+        std::cell::Cell::new(None);
+}
+
 pub trait ListDataTrait {
     fn len(&self) -> usize;
     /// Render the row at `index` into `rect` (in the canvas' current
@@ -186,6 +194,7 @@ impl ListGizmo {
         resources: &Resources,
         rect: &skia_safe::Rect,
     ) {
+        let t_total = std::time::Instant::now();
         let mut debug_paint = Paint::default();
 
         let entry = &self.stack[stack_index];
@@ -193,7 +202,9 @@ impl ListGizmo {
 
         // Give the data source a chance to rebuild its layout cache for the
         // current width. Idempotent when up-to-date.
+        let t_ensure = std::time::Instant::now();
         data_source.ensure_layout(resources, rect.width());
+        let ensure_elapsed = t_ensure.elapsed();
 
         canvas.save();
         canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
@@ -215,6 +226,8 @@ impl ListGizmo {
         let selection = self.scroll.selection_visual();
         let sel_base = self.selected_color.resolve(&resources);
         let mut bg_y = 0.0;
+        let mut render_item_total = std::time::Duration::ZERO;
+        let mut item_count: usize = 0;
         for n in first_visible..last_visible {
             let h = data_source.item_height(n);
             let row_rect = skia_safe::Rect::from_xywh(0.0, bg_y, rect.width(), h);
@@ -235,12 +248,38 @@ impl ListGizmo {
                 canvas.draw_rect(row_rect, &debug_paint);
             }
 
+            let t_item = std::time::Instant::now();
             data_source.render_item(canvas, &resources, n, &row_rect, item_alpha);
+            render_item_total += t_item.elapsed();
+            item_count += 1;
 
             bg_y += h;
         }
 
         canvas.restore();
+
+        let total = t_total.elapsed();
+        let should_log = LAST_LIST_LOG.with(|c| {
+            let now = std::time::Instant::now();
+            match c.get() {
+                Some(last) if now.duration_since(last) < std::time::Duration::from_millis(500) => {
+                    false
+                }
+                _ => {
+                    c.set(Some(now));
+                    true
+                }
+            }
+        });
+        if should_log {
+            println!(
+                "[list] render: total={:.1}ms ensure_layout={:.1}ms render_item_sum={:.1}ms items={}",
+                total.as_secs_f64() * 1000.0,
+                ensure_elapsed.as_secs_f64() * 1000.0,
+                render_item_total.as_secs_f64() * 1000.0,
+                item_count,
+            );
+        }
     }
 
     fn render_header(

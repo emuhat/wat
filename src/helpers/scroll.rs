@@ -20,6 +20,15 @@ pub const PRESELECTION_TRANSITION_TIME: f32 = 0.1;
 /// grab-scroll instead of a selection.
 pub const SCROLL_DRAG_THRESHOLD: f32 = 10.0;
 
+/// Exponential-easing time constant (seconds) for following the drag target.
+/// The official touchscreen only delivers ~30Hz position samples
+/// (raspberrypi/linux#3777), which staircases against our ~67Hz render. Rather
+/// than snap the offset to each sparse sample, we ease the displayed offset
+/// toward the latest target every frame so motion stays smooth between
+/// samples. Lower = snappier but more visible judder; higher = smoother but
+/// laggier. ~one input interval is a good balance.
+const DRAG_SMOOTHING_TAU: f32 = 0.016;
+
 const SCROLLBAR_WIDTH: f32 = 4.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
 const SCROLLBAR_MIN_HEIGHT: f32 = 24.0;
@@ -31,6 +40,11 @@ struct GrabData {
     grab_pt: Point,
     initial_scroll_offset: f32,
     velocity_tracker: VelocityTracker,
+    /// Latest clamped offset the finger is asking for (set by `drag` from the
+    /// sparse touch samples). `update` eases the real offset toward this.
+    target_offset: f32,
+    /// Timestamp of the last easing step, for frame-rate-independent decay.
+    last_ease: Instant,
 }
 
 struct KineticData {
@@ -135,6 +149,8 @@ impl ScrollController {
             grab_pt: pt,
             velocity_tracker: VelocityTracker::new(),
             initial_scroll_offset,
+            target_offset: initial_scroll_offset,
+            last_ease: Instant::now(),
         });
         self.state = new_state;
         true
@@ -159,7 +175,14 @@ impl ScrollController {
             grab.velocity_tracker.add_sample(pt);
             (pt.y - grab.grab_pt.y, grab.initial_scroll_offset)
         };
-        let _ = self.apply_scroll_offset(initial + y_diff, view_height, content_height, scroll_offset);
+
+        // Record where the finger wants the content (clamped), but don't snap
+        // the offset here — `update` eases toward this target every frame (and
+        // owns the actual `*scroll_offset` write + activity timestamp), so a
+        // ~30Hz sample feed renders as smooth ~67Hz motion.
+        let target = Self::clamp_offset(initial + y_diff, view_height, content_height);
+        self.grab_data.as_mut().unwrap().target_offset = target;
+        let _ = scroll_offset; // offset is advanced in `update`, not here
 
         if y_diff.abs() > SCROLL_DRAG_THRESHOLD {
             match &self.state {
@@ -225,6 +248,19 @@ impl ScrollController {
         let mut new_scroll_offset: Option<f32> = None;
         let cur_offset = *scroll_offset;
 
+        // Drag smoothing: ease the displayed offset toward the latest target
+        // between (sparse) touch samples. Done before the state match so we
+        // never hold a borrow of `self.state` while touching `grab_data`.
+        if matches!(self.state, State::GrabScrolling) {
+            if let Some(grab) = self.grab_data.as_mut() {
+                let now = Instant::now();
+                let dt = now.duration_since(grab.last_ease).as_secs_f32();
+                grab.last_ease = now;
+                let alpha = (1.0 - (-dt / DRAG_SMOOTHING_TAU).exp()).clamp(0.0, 1.0);
+                new_scroll_offset = Some(cur_offset + (grab.target_offset - cur_offset) * alpha);
+            }
+        }
+
         if let Some(new_state) = match &mut self.state {
             State::PrePreSelecting(s) => {
                 if s.time.elapsed().as_secs_f32() > PRESELECTION_TRANSITION_TIME {
@@ -279,6 +315,17 @@ impl ScrollController {
         if matches!(self.state, State::KineticScrolling(_)) && at_end {
             self.state = State::Idle;
         }
+    }
+
+    /// Clamp an offset to the valid scroll range for the given dimensions.
+    /// Pure helper (no state) shared by `drag`'s target computation and
+    /// `apply_scroll_offset`'s write path so they agree on the bounds.
+    fn clamp_offset(new_offset: f32, view_height: f32, content_height: f32) -> f32 {
+        if content_height <= view_height {
+            return 0.0;
+        }
+        let max_scroll = content_height - view_height;
+        new_offset.clamp(-max_scroll, 0.0)
     }
 
     /// Clamp `*scroll_offset` to the valid range and record activity if it

@@ -9,6 +9,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+// TEMP diagnostic: rate-limit the [grid] render log to ~2/sec so we can see
+// numbers regardless of how slow a frame is. Restore the 5ms threshold once
+// the print path is confirmed.
+thread_local! {
+    static LAST_GRID_LOG: std::cell::Cell<Option<std::time::Instant>> =
+        std::cell::Cell::new(None);
+}
+
 /// Data source for a grid. Renders one cell at a time; the gizmo owns the
 /// cell rects and hands them to the data source.
 pub trait GridDataTrait {
@@ -283,12 +291,15 @@ impl GridGizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
+        let t_total = std::time::Instant::now();
         let rect = &nodevec[myid].rect;
 
         let Some(ds) = self.data_source.as_ref() else {
             return;
         };
+        let t_ensure = std::time::Instant::now();
         ds.ensure_layout(resources, rect);
+        let ensure_elapsed = t_ensure.elapsed();
 
         canvas.save();
         // Rounded-rect clip + background fill, matching ListGizmo's
@@ -314,6 +325,8 @@ impl GridGizmo {
         let (first_row, last_row) = self.visible_rows(rect);
         let n = ds.len();
 
+        let mut render_cell_total = std::time::Duration::ZERO;
+        let mut cell_count: usize = 0;
         for row in first_row..last_row {
             for col in 0..cols {
                 let idx = row * cols + col;
@@ -333,7 +346,10 @@ impl GridGizmo {
                     _ => 0,
                 };
 
+                let t_cell = std::time::Instant::now();
                 ds.render_cell(canvas, resources, idx, &cell, selection_alpha);
+                render_cell_total += t_cell.elapsed();
+                cell_count += 1;
             }
         }
 
@@ -347,6 +363,29 @@ impl GridGizmo {
             self.content_height(rect),
             self.scroll.last_scroll_activity(),
         );
+
+        let total = t_total.elapsed();
+        let should_log = LAST_GRID_LOG.with(|c| {
+            let now = std::time::Instant::now();
+            match c.get() {
+                Some(last) if now.duration_since(last) < std::time::Duration::from_millis(500) => {
+                    false
+                }
+                _ => {
+                    c.set(Some(now));
+                    true
+                }
+            }
+        });
+        if should_log {
+            println!(
+                "[grid] render: total={:.1}ms ensure_layout={:.1}ms render_cell_sum={:.1}ms cells={}",
+                total.as_secs_f64() * 1000.0,
+                ensure_elapsed.as_secs_f64() * 1000.0,
+                render_cell_total.as_secs_f64() * 1000.0,
+                cell_count,
+            );
+        }
     }
 
     pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {
