@@ -1,4 +1,5 @@
 use crate::base::PropType;
+use crate::color::WatColor;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use std::cell::RefCell;
@@ -9,8 +10,8 @@ use skia_safe::{Canvas, Paint, PaintStyle, Path, Point};
 
 pub struct GraphGizmo {
     pub values: Vec<f32>,
-    pub line_color: skia_safe::Color,
-    pub fill_color: Option<skia_safe::Color>,
+    pub line_color: WatColor,
+    pub fill_color: Option<WatColor>,
     pub line_width: f32,
     pub min: Option<f32>,
     pub max: Option<f32>,
@@ -23,7 +24,7 @@ impl GraphGizmo {
         nodevec: &Vec<WatNode>,
         myid: usize,
         canvas: &Canvas,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         if self.values.len() < 2 {
             return;
@@ -87,7 +88,7 @@ impl GraphGizmo {
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
             paint.set_style(PaintStyle::Fill);
-            paint.set_color(fc);
+            paint.set_color(fc.resolve(resources));
             canvas.draw_path(&fill_path, &paint);
         }
 
@@ -110,14 +111,14 @@ impl GraphGizmo {
         paint.set_anti_alias(true);
         paint.set_style(PaintStyle::Stroke);
         paint.set_stroke_width(self.line_width);
-        paint.set_color(self.line_color);
+        paint.set_color(self.line_color.resolve(resources));
         canvas.draw_path(&curve_path, &paint);
     }
 
     fn new_empty() -> Self {
         Self {
             values: vec![],
-            line_color: skia_safe::Color::WHITE,
+            line_color: WatColor::from(skia_safe::Color::WHITE),
             fill_color: None,
             line_width: 2.0,
             min: None,
@@ -129,7 +130,7 @@ impl GraphGizmo {
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         // Values come as a ValueList from Lua
         self.values = if let Some(PropType::ValueList(vlist)) = props.get("values") {
@@ -137,9 +138,9 @@ impl GraphGizmo {
         } else {
             vec![]
         };
-        self.line_color = parse_helpers::get_skia_color_prop(props, "line_color")
-            .unwrap_or(skia_safe::Color::WHITE);
-        self.fill_color = parse_helpers::get_skia_color_prop(props, "fill_color");
+        self.line_color = parse_helpers::get_color_prop(props, "line_color", resources)
+            .unwrap_or_else(|| WatColor::from(skia_safe::Color::WHITE));
+        self.fill_color = parse_helpers::get_color_prop(props, "fill_color", resources);
         self.line_width = parse_helpers::get_f32_prop(props, "line_width").unwrap_or(2.0);
         self.min = parse_helpers::get_f32_prop(props, "min");
         self.max = parse_helpers::get_f32_prop(props, "max");

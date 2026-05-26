@@ -1,4 +1,5 @@
 use crate::base::PropType;
+use crate::color::WatColor;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use std::cell::RefCell;
@@ -8,7 +9,7 @@ use std::rc::Rc;
 pub struct SimpleTextGizmo {
     pub value: String,
     pub size: f32,
-    pub color: skia_safe::Color,
+    pub color: WatColor,
     /// Horizontal alignment: 0.0 = left, 0.5 = center, 1.0 = right
     pub align: f32,
 }
@@ -19,7 +20,7 @@ impl SimpleTextGizmo {
         nodevec: &Vec<WatNode>,
         myid: usize,
         canvas: &skia_safe::Canvas,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         if self.value.is_empty() {
             return;
@@ -30,7 +31,7 @@ impl SimpleTextGizmo {
 
         let mut paint = skia_safe::Paint::default();
         paint.set_anti_alias(true);
-        paint.set_color(self.color);
+        paint.set_color(self.color.resolve(resources));
 
         let (text_width, bounds) = font.measure_str(&self.value, Some(&paint));
         let x = rect.left() + (rect.width() - text_width) * self.align;
@@ -46,7 +47,7 @@ impl SimpleTextGizmo {
         Self {
             value: String::new(),
             size: 16.0,
-            color: skia_safe::Color::BLACK,
+            color: WatColor::from(skia_safe::Color::BLACK),
             align: 0.5,
         }
     }
@@ -54,12 +55,12 @@ impl SimpleTextGizmo {
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         self.value = parse_helpers::get_string_prop(props, "value").unwrap_or_default();
         self.size = parse_helpers::get_f32_prop(props, "size").unwrap_or(16.0);
-        self.color = parse_helpers::get_skia_color_prop(props, "color")
-            .unwrap_or(skia_safe::Color::BLACK);
+        self.color = parse_helpers::get_color_prop(props, "color", resources)
+            .unwrap_or_else(|| WatColor::from(skia_safe::Color::BLACK));
         self.align = parse_helpers::get_f32_prop(props, "align").unwrap_or(0.5);
     }
 

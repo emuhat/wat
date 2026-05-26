@@ -1,4 +1,5 @@
 use crate::base::PropType;
+use crate::color::WatColor;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use std::cell::RefCell;
@@ -10,9 +11,9 @@ use skia_safe::{Canvas, Paint, RRect, Rect, TextBlob};
 pub struct TabBarGizmo {
     pub tabs: Vec<String>,
     pub active: String,
-    pub active_color: skia_safe::Color,
-    pub inactive_color: skia_safe::Color,
-    pub text_color: skia_safe::Color,
+    pub active_color: WatColor,
+    pub inactive_color: WatColor,
+    pub text_color: WatColor,
     pub corner_radius: f32,
 }
 
@@ -22,7 +23,7 @@ impl TabBarGizmo {
         nodevec: &Vec<WatNode>,
         myid: usize,
         canvas: &Canvas,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         let rect = &nodevec[myid].rect;
         let bar_rect = Rect::from_xywh(rect.left(), rect.top(), rect.width(), rect.height());
@@ -31,7 +32,7 @@ impl TabBarGizmo {
         // Background
         let mut bg_paint = Paint::default();
         bg_paint.set_anti_alias(true);
-        bg_paint.set_color(self.inactive_color);
+        bg_paint.set_color(self.inactive_color.resolve(resources));
         canvas.draw_rrect(bar_rrect, &bg_paint);
 
         let font_size = (rect.height() * 0.4).min(20.0);
@@ -54,13 +55,13 @@ impl TabBarGizmo {
                 let tab_rrect = RRect::new_rect_xy(tab_rect, cr, cr);
                 let mut active_paint = Paint::default();
                 active_paint.set_anti_alias(true);
-                active_paint.set_color(self.active_color);
+                active_paint.set_color(self.active_color.resolve(resources));
                 canvas.draw_rrect(tab_rrect, &active_paint);
             }
 
             let mut text_paint = Paint::default();
             text_paint.set_anti_alias(true);
-            text_paint.set_color(self.text_color);
+            text_paint.set_color(self.text_color.resolve(resources));
 
             let (text_width, bounds) = font.measure_str(label, Some(&text_paint));
             let x = tx + (tab_width - text_width) / 2.0;
@@ -96,9 +97,9 @@ impl TabBarGizmo {
         Self {
             tabs: vec![],
             active: String::new(),
-            active_color: skia_safe::Color::from_argb(255, 80, 136, 220),
-            inactive_color: skia_safe::Color::from_argb(255, 230, 230, 235),
-            text_color: skia_safe::Color::WHITE,
+            active_color: WatColor::from(skia_safe::Color::from_argb(255, 80, 136, 220)),
+            inactive_color: WatColor::from(skia_safe::Color::from_argb(255, 230, 230, 235)),
+            text_color: WatColor::from(skia_safe::Color::WHITE),
             corner_radius: 16.0,
         }
     }
@@ -106,7 +107,7 @@ impl TabBarGizmo {
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         self.tabs = if let Some(PropType::ValueList(vlist)) = props.get("tabs") {
             vlist.clone()
@@ -114,12 +115,12 @@ impl TabBarGizmo {
             vec![]
         };
         self.active = parse_helpers::get_string_prop(props, "active").unwrap_or_default();
-        self.active_color = parse_helpers::get_skia_color_prop(props, "active_color")
-            .unwrap_or(skia_safe::Color::from_argb(255, 80, 136, 220));
-        self.inactive_color = parse_helpers::get_skia_color_prop(props, "inactive_color")
-            .unwrap_or(skia_safe::Color::from_argb(255, 230, 230, 235));
-        self.text_color = parse_helpers::get_skia_color_prop(props, "text_color")
-            .unwrap_or(skia_safe::Color::WHITE);
+        self.active_color = parse_helpers::get_color_prop(props, "active_color", resources)
+            .unwrap_or_else(|| WatColor::from(skia_safe::Color::from_argb(255, 80, 136, 220)));
+        self.inactive_color = parse_helpers::get_color_prop(props, "inactive_color", resources)
+            .unwrap_or_else(|| WatColor::from(skia_safe::Color::from_argb(255, 230, 230, 235)));
+        self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
+            .unwrap_or_else(|| WatColor::from(skia_safe::Color::WHITE));
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(16.0);
     }
 
