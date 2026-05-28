@@ -1,6 +1,7 @@
 use crate::base::PropType;
 use crate::base::Resources;
 use crate::color::WatColor;
+use crate::helpers::smoother::{Smoother, SmootherConfig};
 use crate::node::WatNode;
 use crate::parse_helpers;
 use skia_safe::Color;
@@ -14,6 +15,25 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Smoothing config for the slider thumb. Operates in normalized 0..1 travel.
+/// Prediction is cranked (slider travel is short and you're aiming at a value,
+/// so reversals mid-drag are rare) to keep the thumb snappy against the sparse
+/// ~42Hz touch feed. Tune on-device: raise `predict_strength` for more snap,
+/// lower `tau` for less judder. The predicted thumb is what's drawn; the value
+/// committed to `on_value_changed` is the non-predicted eased value, so volume
+/// / seek never overshoots where the finger actually was.
+const SLIDER_SMOOTHING: SmootherConfig = SmootherConfig {
+    tau: 0.04,
+    predict_strength: 0.6,
+    predict_window: 0.04,
+    max_speed: 12.0,
+    vel_smoothing: 0.3,
+};
+
+/// Don't refire `on_value_changed` for sub-threshold jitter in the committed
+/// value (avoids spamming the audio path at render rate while holding still).
+const COMMIT_EPSILON: f32 = 0.0005;
+
 pub struct SliderGizmo {
     pub bar_fill_color: WatColor,
     pub bar_stroke_color: WatColor,
@@ -23,6 +43,12 @@ pub struct SliderGizmo {
     pub pressed: bool,
     on_value_changed: Option<Box<dyn FnMut(f32)>>,
     on_ungrab: Option<Box<dyn FnMut(f32)>>,
+    /// Eases/predicts the thumb between sparse touch samples. Only drives
+    /// `slider_pos` while `pressed`; when idle, `slider_pos` is owned by the
+    /// caller (e.g. the music player writing playback progress).
+    smoother: Smoother,
+    /// Last value handed to `on_value_changed`, to suppress no-op refires.
+    last_committed: f32,
     shadow_offset_x: f32,
     shadow_offset_y: f32,
     shadow_blur_radius: f32,
@@ -36,26 +62,58 @@ impl SliderGizmo {
         myid: usize,
         pt: skia_safe::Point,
     ) -> Option<usize> {
-        self.update_slider_from_point(nodevec, myid, pt);
+        // Jump to the press location (no easing on the initial grab) and clear
+        // any stale motion, so the thumb snaps to the finger and the drag eases
+        // from there.
+        let target = self.point_to_norm(nodevec, myid, pt);
+        self.smoother.reset(target);
+        self.slider_pos = target;
         self.pressed = true;
         Some(myid)
     }
 
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {
-        self.update_slider_from_point(nodevec, myid, pt);
+        // Record the latest raw target; the per-frame `update` eases/predicts
+        // the displayed thumb and commits the value, so a sparse ~42Hz feed
+        // renders smoothly and never overshoots the committed value.
+        let target = self.point_to_norm(nodevec, myid, pt);
+        self.smoother.set_target(target);
+    }
 
-        // Run the callback
-        if let Some(on_value_changed) = &mut self.on_value_changed {
-            on_value_changed(self.slider_pos);
+    /// Per-frame tick. Eases the displayed thumb toward the (predicted) finger
+    /// position and commits the non-predicted eased value. No-op while idle so
+    /// callers retain ownership of `slider_pos`.
+    pub fn update(&mut self) {
+        if !self.pressed {
+            return;
+        }
+        self.smoother.tick();
+        self.slider_pos = self.smoother.display().clamp(0.0, 1.0);
+
+        let committed = self.smoother.committed().clamp(0.0, 1.0);
+        if (committed - self.last_committed).abs() > COMMIT_EPSILON {
+            self.last_committed = committed;
+            if let Some(on_value_changed) = &mut self.on_value_changed {
+                on_value_changed(committed);
+            }
         }
     }
 
     pub fn ungrab(&mut self) {
         self.pressed = false;
 
-        // Run the callback
+        // Land exactly on the last real sample (drop any prediction lead) so
+        // the committed value is where the finger actually released.
+        self.smoother.snap_to_target();
+        let final_value = self.smoother.target().clamp(0.0, 1.0);
+        self.slider_pos = final_value;
+        self.last_committed = final_value;
+
+        if let Some(on_value_changed) = &mut self.on_value_changed {
+            on_value_changed(final_value);
+        }
         if let Some(on_ungrab) = &mut self.on_ungrab {
-            on_ungrab(self.slider_pos);
+            on_ungrab(final_value);
         }
     }
 
@@ -97,14 +155,9 @@ impl SliderGizmo {
         self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), 15.0);
     }
 
-    fn update_slider_from_point(
-        &mut self,
-        nodevec: &Vec<WatNode>,
-        myid: usize,
-        pt: skia_safe::Point,
-    ) {
+    fn point_to_norm(&self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) -> f32 {
         let rect = &nodevec[myid].rect;
-        self.slider_pos = (pt.x / rect.width()).clamp(0.0, 1.0);
+        (pt.x / rect.width()).clamp(0.0, 1.0)
     }
 
     fn draw_circle_with_shadow(
@@ -159,6 +212,8 @@ impl SliderGizmo {
             pressed: false,
             on_value_changed: None,
             on_ungrab: None,
+            smoother: Smoother::new(SLIDER_SMOOTHING, 0.2),
+            last_committed: 0.2,
             shadow_offset_x: 0.0,
             shadow_offset_y: 0.0,
             shadow_blur_radius: 4.0,

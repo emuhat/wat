@@ -94,7 +94,9 @@ impl Gizmo {
             Gizmo::Image(rc) => rc.borrow_mut().update(nodevec, myid),
             // Rect renders and hit-tests children, so it must tick them too.
             Gizmo::Rect(rc) => rc.borrow().update(nodevec, myid),
-            Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) | Gizmo::Slider(_) => {}
+            // Eases/predicts the thumb between sparse touch samples while grabbed.
+            Gizmo::Slider(rc) => rc.borrow_mut().update(),
+            Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) => {}
             Gizmo::Graph(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) | Gizmo::Icon(_) => {}
             // No per-frame work: state changes only on tap.
             Gizmo::Checkbox(_) => {}

@@ -6,6 +6,7 @@
 //! the scroll offset + layout dimensions. Works for flat vertical lists
 //! (`ListGizmo`) and will work for grids.
 
+use crate::helpers::smoother::{Smoother, SmootherConfig};
 use crate::helpers::transition::Transition;
 use crate::helpers::velocity_tracker::VelocityTracker;
 use skia_safe::{Color, Paint, Point, RRect, Rect};
@@ -21,13 +22,26 @@ pub const PRESELECTION_TRANSITION_TIME: f32 = 0.1;
 pub const SCROLL_DRAG_THRESHOLD: f32 = 10.0;
 
 /// Exponential-easing time constant (seconds) for following the drag target.
-/// The official touchscreen only delivers ~30Hz position samples
-/// (raspberrypi/linux#3777), which staircases against our ~67Hz render. Rather
-/// than snap the offset to each sparse sample, we ease the displayed offset
-/// toward the latest target every frame so motion stays smooth between
-/// samples. Lower = snappier but more visible judder; higher = smoother but
-/// laggier. ~one input interval is a good balance.
+/// The touchscreen only delivers ~42Hz position samples (measured), which
+/// staircases against our ~67Hz render. Rather than snap the offset to each
+/// sparse sample, we ease the displayed offset toward the latest target every
+/// frame so motion stays smooth between samples. Lower = snappier but more
+/// visible judder; higher = smoother but laggier. ~one input interval is a
+/// good balance.
 const DRAG_SMOOTHING_TAU: f32 = 0.016;
+
+/// Smoothing config for grab-drag. `predict_strength` is 0, so this is pure
+/// easing — identical to the original hand-rolled exponential follow. Unlike
+/// the slider (short travel, value-committing), grab-scroll already feels fine
+/// lagging slightly and an overshoot-on-stop would be visible, so prediction
+/// stays off here unless we deliberately tune it up.
+const DRAG_SMOOTHING: SmootherConfig = SmootherConfig {
+    tau: DRAG_SMOOTHING_TAU,
+    predict_strength: 0.0,
+    predict_window: 0.04,
+    max_speed: 12000.0,
+    vel_smoothing: 0.3,
+};
 
 const SCROLLBAR_WIDTH: f32 = 4.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
@@ -40,11 +54,9 @@ struct GrabData {
     grab_pt: Point,
     initial_scroll_offset: f32,
     velocity_tracker: VelocityTracker,
-    /// Latest clamped offset the finger is asking for (set by `drag` from the
-    /// sparse touch samples). `update` eases the real offset toward this.
-    target_offset: f32,
-    /// Timestamp of the last easing step, for frame-rate-independent decay.
-    last_ease: Instant,
+    /// Eases the displayed offset toward the latest clamped target (set by
+    /// `drag` from the sparse touch samples). `update` ticks it each frame.
+    smoother: Smoother,
 }
 
 struct KineticData {
@@ -149,8 +161,7 @@ impl ScrollController {
             grab_pt: pt,
             velocity_tracker: VelocityTracker::new(),
             initial_scroll_offset,
-            target_offset: initial_scroll_offset,
-            last_ease: Instant::now(),
+            smoother: Smoother::new(DRAG_SMOOTHING, initial_scroll_offset),
         });
         self.state = new_state;
         true
@@ -181,7 +192,7 @@ impl ScrollController {
         // owns the actual `*scroll_offset` write + activity timestamp), so a
         // ~30Hz sample feed renders as smooth ~67Hz motion.
         let target = Self::clamp_offset(initial + y_diff, view_height, content_height);
-        self.grab_data.as_mut().unwrap().target_offset = target;
+        self.grab_data.as_mut().unwrap().smoother.set_target(target);
         let _ = scroll_offset; // offset is advanced in `update`, not here
 
         if y_diff.abs() > SCROLL_DRAG_THRESHOLD {
@@ -253,11 +264,8 @@ impl ScrollController {
         // never hold a borrow of `self.state` while touching `grab_data`.
         if matches!(self.state, State::GrabScrolling) {
             if let Some(grab) = self.grab_data.as_mut() {
-                let now = Instant::now();
-                let dt = now.duration_since(grab.last_ease).as_secs_f32();
-                grab.last_ease = now;
-                let alpha = (1.0 - (-dt / DRAG_SMOOTHING_TAU).exp()).clamp(0.0, 1.0);
-                new_scroll_offset = Some(cur_offset + (grab.target_offset - cur_offset) * alpha);
+                grab.smoother.tick();
+                new_scroll_offset = Some(grab.smoother.display());
             }
         }
 
