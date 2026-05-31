@@ -20,6 +20,11 @@ use std::rc::Rc;
 
 const LEVEL_TRANSITION_TIME: f32 = 0.25;
 
+/// Width of the right-side tap zone reserved for the disclosure action.
+/// Data sources that implement `has_disclosure` should reserve this width
+/// when measuring text so labels don't run under the chevron.
+pub const DISCLOSURE_ZONE_WIDTH: f32 = 72.0;
+
 // Diagnostic [list] render timing, gated behind `render_debug_enabled()`
 // (WAT_SCROLL_DEBUG / neptune --stats). Rate-limited to ~2/sec so the log stays
 // readable while still reflecting live frame costs.
@@ -44,7 +49,11 @@ pub trait ListDataTrait {
         resources: &Resources,
         index: usize,
         rect: &skia_safe::Rect,
+        // selection_alpha: non-zero during a normal (full-row) tap animation.
+        // disclosure_alpha: non-zero during a disclosure (chevron-only) tap animation.
+        // The two are mutually exclusive — only one is non-zero at a time.
         selection_alpha: u8,
+        disclosure_alpha: u8,
     );
     fn item_height(&self, index: usize) -> f32;
     fn header_text(&self) -> &str {
@@ -52,6 +61,12 @@ pub trait ListDataTrait {
     }
     fn is_selectable(&self, _index: usize) -> bool {
         true
+    }
+    /// Whether this item has a separate disclosure tap zone on the right side.
+    /// When true, tapping the right `DISCLOSURE_ZONE_WIDTH` strip calls
+    /// `disclosure_handler` instead of `item_handler`.
+    fn has_disclosure(&self, _index: usize) -> bool {
+        false
     }
     /// Called by ListGizmo at the top of render with the available width,
     /// giving the data source a chance to (re)measure wrapped text and
@@ -63,6 +78,9 @@ pub trait ListDataTrait {
 pub type ItemHandler = RefCell<Box<dyn FnMut(usize) -> Option<DataSourceAndHandler>>>;
 pub struct DataSourceAndHandler {
     pub item_handler: Rc<ItemHandler>,
+    /// Called in place of `item_handler` when the tap lands in the right-side
+    /// disclosure zone and `data_source.has_disclosure(index)` is true.
+    pub disclosure_handler: Option<Rc<ItemHandler>>,
     pub data_source: Rc<dyn ListDataTrait>,
 }
 
@@ -73,6 +91,7 @@ impl DataSourceAndHandler {
     {
         DataSourceAndHandler {
             item_handler: Rc::new(RefCell::new(Box::new(item_handler))),
+            disclosure_handler: None,
             data_source,
         }
     }
@@ -80,7 +99,8 @@ impl DataSourceAndHandler {
     pub fn new_from_rc(data_source: Rc<dyn ListDataTrait>, handler: Rc<ItemHandler>) -> Self {
         DataSourceAndHandler {
             item_handler: handler,
-            data_source: data_source,
+            disclosure_handler: None,
+            data_source,
         }
     }
 }
@@ -120,12 +140,19 @@ pub struct ListGizmo {
     /// Row tint drawn behind the selected item during the
     /// preselect → select → postselect animation. The alpha comes from
     /// `SelectionVisual` (0 → 255 → 0 envelope).
-    selected_color: WatColor,
+    pub selected_color: WatColor,
     scroll: ScrollController,
     header: Option<HeaderInfo>,
     stack: Vec<StackEntry>,
     back_button: Option<BackButtonStuff>,
     level_transition: LevelTransitionState,
+    /// Set in `find_grab` when the press lands in the disclosure zone of a
+    /// `has_disclosure` item. Cleared in `ungrab_internal` after routing.
+    disclosure_pressed: bool,
+    /// Mirrors `disclosure_pressed` at press time and stays true through the
+    /// full selection animation so `render_list` can draw the chevron-only
+    /// highlight instead of the full-row highlight.
+    disclosure_selection: bool,
 }
 
 impl ListGizmo {
@@ -245,11 +272,32 @@ impl ListGizmo {
                     sel_base.g(),
                     sel_base.b(),
                 ));
-                canvas.draw_rect(row_rect, &debug_paint);
+                if self.disclosure_selection {
+                    // Square for normal-height rows; elongates naturally for taller rows.
+                    let side = (DISCLOSURE_ZONE_WIDTH - 4.0).min(row_rect.height() - 4.0);
+                    let zone_cx = row_rect.right() - DISCLOSURE_ZONE_WIDTH / 2.0;
+                    let chevron_rect = Rect::from_xywh(
+                        zone_cx - side / 2.0,
+                        row_rect.top() + (row_rect.height() - side) / 2.0,
+                        side,
+                        side,
+                    );
+                    canvas.draw_rrect(
+                        RRect::new_rect_xy(chevron_rect, 10.0, 10.0),
+                        &debug_paint,
+                    );
+                } else {
+                    canvas.draw_rect(row_rect, &debug_paint);
+                }
             }
 
             let t_item = std::time::Instant::now();
-            data_source.render_item(canvas, &resources, n, &row_rect, item_alpha);
+            let (sel_alpha, disc_alpha) = if self.disclosure_selection {
+                (0, item_alpha)
+            } else {
+                (item_alpha, 0)
+            };
+            data_source.render_item(canvas, &resources, n, &row_rect, sel_alpha, disc_alpha);
             render_item_total += t_item.elapsed();
             item_count += 1;
 
@@ -511,6 +559,8 @@ impl ListGizmo {
             header: None,
             back_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
+            disclosure_pressed: false,
+            disclosure_selection: false,
         }
     }
 
@@ -687,14 +737,21 @@ impl ListGizmo {
     }
 
     pub fn ungrab_internal(&mut self) {
-        if let Some(index) = self.scroll.release() {
-            let next_dsh = {
+        let next_dsh = if let Some(index) = self.scroll.release() {
+            if self.disclosure_pressed {
+                // Clone the Rc so we don't hold a borrow on self.stack while calling.
+                let dh = self.stack.last().and_then(|e| e.dsh.disclosure_handler.clone());
+                dh.and_then(|dh| dh.borrow_mut()(index))
+            } else {
                 let mut handler = self.cur_stack_mut().dsh.item_handler.borrow_mut();
                 handler(index)
-            };
-            if let Some(next_dsh) = next_dsh {
-                self.push_dsh(next_dsh);
             }
+        } else {
+            None
+        };
+        self.disclosure_pressed = false;
+        if let Some(next_dsh) = next_dsh {
+            self.push_dsh(next_dsh);
         }
     }
 
@@ -721,7 +778,7 @@ impl ListGizmo {
 
     pub fn find_grab(
         &mut self,
-        _nodevec: &Vec<WatNode>,
+        nodevec: &Vec<WatNode>,
         myid: usize,
         in_pt: skia_safe::Point,
     ) -> Option<usize> {
@@ -761,9 +818,22 @@ impl ListGizmo {
         // Figure out which item (if any) the tap lands on. A tap in the
         // whitespace past the last item, or on a non-selectable item, means
         // `hit = None` and the controller decides what to do.
-        let hit = match Self::item_at_y(data_source.as_ref(), pt.y - cur_scroll_offset) {
-            Some(idx) if data_source.is_selectable(idx) => Some(idx),
-            _ => None,
+        let item_at = Self::item_at_y(data_source.as_ref(), pt.y - cur_scroll_offset);
+        let in_disclosure_zone =
+            nodevec[myid].rect.right() - in_pt.x < DISCLOSURE_ZONE_WIDTH;
+
+        let hit = match item_at {
+            Some(idx) if data_source.is_selectable(idx) => {
+                self.disclosure_pressed =
+                    in_disclosure_zone && data_source.has_disclosure(idx);
+                self.disclosure_selection = self.disclosure_pressed;
+                Some(idx)
+            }
+            _ => {
+                self.disclosure_pressed = false;
+                self.disclosure_selection = false;
+                None
+            }
         };
 
         if self.scroll.press(pt, hit, cur_scroll_offset) {
