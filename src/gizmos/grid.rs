@@ -361,6 +361,11 @@ impl GridGizmo {
 
         canvas.restore();
 
+        let scroll_top = (-self.scroll_offset).max(0.0);
+        let scroll_bottom =
+            (self.content_height(rect) + self.scroll_offset - rect.height()).max(0.0);
+        scroll::render_scroll_shadows(canvas, rect, clip_radius, 0.0, scroll_top, scroll_bottom);
+
         // Scrollbar — drawn in rect's own coord space.
         scroll::render_scrollbar(
             canvas,

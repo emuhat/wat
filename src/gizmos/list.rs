@@ -569,6 +569,26 @@ impl ListGizmo {
 
         canvas.restore();
 
+        if !self.stack.is_empty() {
+            let scroll_offset = self.cur_scroll_offset();
+            let header_height = self.effective_header_height();
+            let scroll_view_height = full_rect.height() - header_height;
+            let pure_content_height = Self::content_height(
+                self.stack.last().unwrap().dsh.data_source.as_ref(),
+            );
+            let scroll_top = (-scroll_offset).max(0.0);
+            let scroll_bottom =
+                (pure_content_height + scroll_offset - scroll_view_height).max(0.0);
+            scroll::render_scroll_shadows(
+                canvas,
+                full_rect,
+                self.corner_radius,
+                header_height,
+                scroll_top,
+                scroll_bottom,
+            );
+        }
+
         if let Some(stroke_color) = &self.stroke_color {
             let mut stroke_paint = Paint::default();
             stroke_paint.set_anti_alias(true);

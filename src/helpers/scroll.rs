@@ -9,7 +9,7 @@
 use crate::helpers::smoother::{Smoother, SmootherConfig};
 use crate::helpers::transition::Transition;
 use crate::helpers::velocity_tracker::VelocityTracker;
-use skia_safe::{Color, Paint, Point, RRect, Rect};
+use skia_safe::{gradient_shader, ClipOp, Color, Paint, Point, RRect, Rect, TileMode};
 use std::time::Instant;
 
 pub const KINETIC_DECAY: f32 = 0.97;
@@ -404,4 +404,70 @@ pub fn render_scrollbar(
     paint.set_color(Color::from_argb(alpha.round() as u8, 0, 0, 0));
     let radius = SCROLLBAR_WIDTH * 0.5;
     canvas.draw_rrect(RRect::new_rect_xy(bar_rect, radius, radius), &paint);
+}
+
+/// Draw top and/or bottom scroll-edge fade shadows inside a rounded rect.
+///
+/// `top_offset` shifts where the top shadow begins — pass `header_height`
+/// for a list (so the shadow starts below the header), or `0.0` for a grid.
+/// `scroll_top` / `scroll_bottom` are the pixel amounts of content hidden
+/// above / below the viewport; pass 0.0 to suppress that edge.
+pub fn render_scroll_shadows(
+    canvas: &skia_safe::Canvas,
+    rect: &Rect,
+    corner_radius: f32,
+    top_offset: f32,
+    scroll_top: f32,
+    scroll_bottom: f32,
+) {
+    const SHADOW_H: f32 = 32.0;
+    const MAX_ALPHA: u8 = 80;
+
+    if scroll_top <= 0.0 && scroll_bottom <= 0.0 {
+        return;
+    }
+
+    canvas.save();
+    canvas.clip_rrect(
+        RRect::new_rect_xy(*rect, corner_radius, corner_radius),
+        ClipOp::Intersect,
+        true,
+    );
+
+    if scroll_top > 0.0 {
+        let alpha = ((scroll_top / SHADOW_H).min(1.0) * MAX_ALPHA as f32) as u8;
+        let y0 = rect.top() + top_offset;
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_shader(gradient_shader::linear(
+            (Point::new(0.0, y0), Point::new(0.0, y0 + SHADOW_H)),
+            [Color::from_argb(alpha, 0, 0, 0), Color::from_argb(0, 0, 0, 0)].as_ref(),
+            None,
+            TileMode::Clamp,
+            None,
+            None,
+        ));
+        canvas.draw_rect(Rect::from_xywh(rect.left(), y0, rect.width(), SHADOW_H), &paint);
+    }
+
+    if scroll_bottom > 0.0 {
+        let alpha = ((scroll_bottom / SHADOW_H).min(1.0) * MAX_ALPHA as f32) as u8;
+        let y1 = rect.bottom();
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_shader(gradient_shader::linear(
+            (Point::new(0.0, y1 - SHADOW_H), Point::new(0.0, y1)),
+            [Color::from_argb(0, 0, 0, 0), Color::from_argb(alpha, 0, 0, 0)].as_ref(),
+            None,
+            TileMode::Clamp,
+            None,
+            None,
+        ));
+        canvas.draw_rect(
+            Rect::from_xywh(rect.left(), y1 - SHADOW_H, rect.width(), SHADOW_H),
+            &paint,
+        );
+    }
+
+    canvas.restore();
 }
