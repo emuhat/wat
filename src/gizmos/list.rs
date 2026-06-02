@@ -579,6 +579,11 @@ impl ListGizmo {
             let scroll_top = (-scroll_offset).max(0.0);
             let scroll_bottom =
                 (pure_content_height + scroll_offset - scroll_view_height).max(0.0);
+            let alpha_scale = match &self.level_transition {
+                LevelTransitionState::NotTransitioning => 1.0,
+                LevelTransitionState::TransitioningIn(t)
+                | LevelTransitionState::TransitioningOut(t) => t.value(),
+            };
             scroll::render_scroll_shadows(
                 canvas,
                 full_rect,
@@ -586,6 +591,7 @@ impl ListGizmo {
                 header_height,
                 scroll_top,
                 scroll_bottom,
+                alpha_scale,
             );
         }
 

@@ -419,6 +419,7 @@ pub fn render_scroll_shadows(
     top_offset: f32,
     scroll_top: f32,
     scroll_bottom: f32,
+    alpha_scale: f32,
 ) {
     const SHADOW_H: f32 = 32.0;
     const MAX_ALPHA: u8 = 80;
@@ -435,7 +436,7 @@ pub fn render_scroll_shadows(
     );
 
     if scroll_top > 0.0 {
-        let alpha = ((scroll_top / SHADOW_H).min(1.0) * MAX_ALPHA as f32) as u8;
+        let alpha = ((scroll_top / SHADOW_H).min(1.0) * MAX_ALPHA as f32 * alpha_scale) as u8;
         let y0 = rect.top() + top_offset;
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
@@ -451,7 +452,7 @@ pub fn render_scroll_shadows(
     }
 
     if scroll_bottom > 0.0 {
-        let alpha = ((scroll_bottom / SHADOW_H).min(1.0) * MAX_ALPHA as f32) as u8;
+        let alpha = ((scroll_bottom / SHADOW_H).min(1.0) * MAX_ALPHA as f32 * alpha_scale) as u8;
         let y1 = rect.bottom();
         let mut paint = Paint::default();
         paint.set_anti_alias(true);

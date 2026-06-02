@@ -39,6 +39,10 @@ pub struct SliderGizmo {
     pub bar_stroke_color: WatColor,
     pub knob_fill_color: WatColor,
     pub knob_stroke_color: WatColor,
+    pub knob_pressed_fill_color: WatColor,
+    pub knob_pressed_stroke_color: WatColor,
+    pub knob_radius: f32,
+    pub knob_stroke_width: f32,
     pub slider_pos: f32,
     pub pressed: bool,
     on_value_changed: Option<Box<dyn FnMut(f32)>>,
@@ -152,7 +156,7 @@ impl SliderGizmo {
 
         let xoff = rect.width() * self.slider_pos.clamp(0.0, 1.0);
 
-        self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), 15.0);
+        self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), self.knob_radius);
     }
 
     fn point_to_norm(&self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) -> f32 {
@@ -185,20 +189,24 @@ impl SliderGizmo {
 
         // --- Main Circle ---
         let mut circle_paint = Paint::default();
-        circle_paint.set_color(if !self.pressed {
-            self.knob_fill_color.resolve(&resources)
+        circle_paint.set_color(if self.pressed {
+            self.knob_pressed_fill_color.resolve(&resources)
         } else {
-            Color::BLUE
+            self.knob_fill_color.resolve(&resources)
         });
         circle_paint.set_anti_alias(true);
         canvas.draw_circle(center, radius, &circle_paint);
 
         // Outline (stroke) on top
         let mut stroke_paint = Paint::default();
-        stroke_paint.set_color(self.knob_stroke_color.resolve(&resources));
+        stroke_paint.set_color(if self.pressed {
+            self.knob_pressed_stroke_color.resolve(&resources)
+        } else {
+            self.knob_stroke_color.resolve(&resources)
+        });
         stroke_paint.set_anti_alias(true);
         stroke_paint.set_style(PaintStyle::Stroke);
-        stroke_paint.set_stroke_width(2.0);
+        stroke_paint.set_stroke_width(self.knob_stroke_width);
         canvas.draw_circle(center, radius, &stroke_paint);
     }
 
@@ -208,6 +216,10 @@ impl SliderGizmo {
             bar_stroke_color: WatColor::from(Color::RED),
             knob_fill_color: WatColor::from(Color::BLUE),
             knob_stroke_color: WatColor::from(Color::BLUE),
+            knob_pressed_fill_color: WatColor::from(Color::BLUE),
+            knob_pressed_stroke_color: WatColor::from(Color::BLUE),
+            knob_radius: 15.0,
+            knob_stroke_width: 2.0,
             slider_pos: 0.2,
             pressed: false,
             on_value_changed: None,
@@ -239,6 +251,15 @@ impl SliderGizmo {
         self.knob_stroke_color =
             parse_helpers::get_color_prop(props, "knob_stroke_color", resources)
                 .unwrap_or_else(|| WatColor::from(Color::BLUE));
+        self.knob_pressed_fill_color =
+            parse_helpers::get_color_prop(props, "knob_pressed_fill_color", resources)
+                .unwrap_or_else(|| WatColor::from(Color::BLUE));
+        self.knob_pressed_stroke_color =
+            parse_helpers::get_color_prop(props, "knob_pressed_stroke_color", resources)
+                .unwrap_or_else(|| WatColor::from(Color::BLUE));
+        self.knob_radius = parse_helpers::get_f32_prop(props, "knob_radius").unwrap_or(15.0);
+        self.knob_stroke_width =
+            parse_helpers::get_f32_prop(props, "knob_stroke_width").unwrap_or(2.0);
         self.shadow_offset_x = parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0);
         self.shadow_offset_y = parse_helpers::get_f32_prop(props, "shadow_offset_y").unwrap_or(0.0);
         self.shadow_blur_radius =
