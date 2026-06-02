@@ -4,7 +4,7 @@ use crate::color::WatColor;
 use crate::helpers::scroll::{self, ScrollController, SelectionVisual};
 use crate::node::WatNode;
 use crate::parse_helpers;
-use skia_safe::{ClipOp, Color, Paint, Point, RRect, Rect};
+use skia_safe::{ClipOp, Color, Paint, PaintStyle, Point, RRect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -59,6 +59,8 @@ pub struct GridGizmo {
     /// count is derived from `cell_width`.
     forced_columns: Option<usize>,
     background_color: WatColor,
+    stroke_color: Option<WatColor>,
+    stroke_width: f32,
     /// Optional per-grid color overrides surfaced for data sources. The
     /// grid itself doesn't paint these — `PresetsDataSource` (and any other
     /// consumer) reads them via the accessor methods and falls back to the
@@ -83,6 +85,8 @@ impl GridGizmo {
             padding: 10.0,
             forced_columns: None,
             background_color: WatColor::from(Color::WHITE),
+            stroke_color: None,
+            stroke_width: 1.0,
             tile_base: None,
             tile_selected: None,
             text_color: None,
@@ -109,6 +113,8 @@ impl GridGizmo {
         self.forced_columns = parse_helpers::get_usize_prop(props, "columns").filter(|n| *n > 0);
         self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.stroke_color = parse_helpers::get_color_prop(props, "stroke_color", resources);
+        self.stroke_width = parse_helpers::get_f32_prop(props, "stroke_width").unwrap_or(1.0);
         self.tile_base = parse_helpers::get_color_prop(props, "tile_base", resources);
         self.tile_selected = parse_helpers::get_color_prop(props, "tile_selected", resources);
         self.text_color = parse_helpers::get_color_prop(props, "text_color", resources);
@@ -363,6 +369,18 @@ impl GridGizmo {
             self.content_height(rect),
             self.scroll.last_scroll_activity(),
         );
+
+        if let Some(stroke_color) = &self.stroke_color {
+            let mut stroke_paint = Paint::default();
+            stroke_paint.set_anti_alias(true);
+            stroke_paint.set_style(PaintStyle::Stroke);
+            stroke_paint.set_stroke_width(self.stroke_width);
+            stroke_paint.set_color(stroke_color.resolve(resources));
+            canvas.draw_rrect(
+                RRect::new_rect_xy(rect, clip_radius, clip_radius),
+                &stroke_paint,
+            );
+        }
 
         if crate::helpers::render_debug_enabled() {
             let total = t_total.elapsed();

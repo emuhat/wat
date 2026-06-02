@@ -7,13 +7,16 @@ use crate::helpers::transition::Transition;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use crate::parse_helpers::get_string_prop;
+use skia_safe::gradient_shader;
 use skia_safe::ClipOp;
 use skia_safe::Color;
 use skia_safe::Contains;
 use skia_safe::Paint;
+use skia_safe::PaintStyle;
 use skia_safe::Point;
 use skia_safe::RRect;
 use skia_safe::Rect;
+use skia_safe::TileMode;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -137,6 +140,10 @@ pub struct ListGizmo {
     header_bg_color: WatColor,
     header_text_color: WatColor,
     background_color: WatColor,
+    corner_radius: f32,
+    header_gradient_end: Option<WatColor>,
+    stroke_color: Option<WatColor>,
+    stroke_width: f32,
     /// Row tint drawn behind the selected item during the
     /// preselect → select → postselect animation. The alpha comes from
     /// `SelectionVisual` (0 → 255 → 0 envelope).
@@ -455,8 +462,27 @@ impl ListGizmo {
         // space for a header on the current level.
         if self.header.is_some() && current_has_header {
             let mut header_bg_paint = Paint::default();
-            header_bg_paint.set_color(self.header_bg_color.resolve(&resources));
             header_bg_paint.set_anti_alias(true);
+            if let Some(end_color) = &self.header_gradient_end {
+                let shader = gradient_shader::linear(
+                    (
+                        Point::new(header_rect.left(), header_rect.top()),
+                        Point::new(header_rect.left(), header_rect.bottom()),
+                    ),
+                    [
+                        self.header_bg_color.resolve(&resources),
+                        end_color.resolve(&resources),
+                    ]
+                    .as_ref(),
+                    None,
+                    TileMode::Clamp,
+                    None,
+                    None,
+                );
+                header_bg_paint.set_shader(shader);
+            } else {
+                header_bg_paint.set_color(self.header_bg_color.resolve(&resources));
+            }
             canvas.draw_rect(header_rect, &header_bg_paint);
         }
 
@@ -525,7 +551,7 @@ impl ListGizmo {
 
         // Apply the clip
         canvas.clip_rrect(
-            RRect::new_rect_xy(full_rect, 10.0, 10.0),
+            RRect::new_rect_xy(full_rect, self.corner_radius, self.corner_radius),
             ClipOp::Intersect,
             true,
         );
@@ -542,6 +568,18 @@ impl ListGizmo {
         }
 
         canvas.restore();
+
+        if let Some(stroke_color) = &self.stroke_color {
+            let mut stroke_paint = Paint::default();
+            stroke_paint.set_anti_alias(true);
+            stroke_paint.set_style(PaintStyle::Stroke);
+            stroke_paint.set_stroke_width(self.stroke_width);
+            stroke_paint.set_color(stroke_color.resolve(&resources));
+            canvas.draw_rrect(
+                RRect::new_rect_xy(full_rect, self.corner_radius, self.corner_radius),
+                &stroke_paint,
+            );
+        }
     }
 
     fn new_empty() -> Self {
@@ -553,6 +591,10 @@ impl ListGizmo {
             header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
             header_text_color: WatColor::from(Color::BLACK),
             background_color: WatColor::from(Color::WHITE),
+            corner_radius: 10.0,
+            header_gradient_end: None,
+            stroke_color: None,
+            stroke_width: 1.0,
             selected_color: WatColor::from(Color::BLUE),
             scroll: ScrollController::new(),
             stack: Vec::with_capacity(5),
@@ -589,6 +631,11 @@ impl ListGizmo {
                 .unwrap_or_else(|| WatColor::from(Color::BLACK));
         self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(10.0);
+        self.header_gradient_end =
+            parse_helpers::get_color_prop(props, "header_gradient_end", resources);
+        self.stroke_color = parse_helpers::get_color_prop(props, "stroke_color", resources);
+        self.stroke_width = parse_helpers::get_f32_prop(props, "stroke_width").unwrap_or(1.0);
         self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::BLUE));
     }
