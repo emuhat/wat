@@ -154,9 +154,6 @@ pub struct ListGizmo {
     back_button: Option<ButtonStuff>,
     home_button: Option<ButtonStuff>,
     level_transition: LevelTransitionState,
-    /// When true, the next TransitioningOut completion truncates the stack to
-    /// the root entry instead of just popping one level (used by home button).
-    pop_to_root: bool,
     /// Set in `find_grab` when the press lands in the disclosure zone of a
     /// `has_disclosure` item. Cleared in `ungrab_internal` after routing.
     disclosure_pressed: bool,
@@ -672,7 +669,6 @@ impl ListGizmo {
             back_button: None,
             home_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
-            pop_to_root: false,
             disclosure_pressed: false,
             disclosure_selection: false,
         }
@@ -844,12 +840,7 @@ impl ListGizmo {
 
         if finished {
             if matches!(self.level_transition, LevelTransitionState::TransitioningOut(_)) {
-                if self.pop_to_root {
-                    self.stack.truncate(1);
-                    self.pop_to_root = false;
-                } else {
-                    self.stack.pop();
-                }
+                self.stack.pop();
             }
             self.level_transition = LevelTransitionState::NotTransitioning;
         }
@@ -917,7 +908,13 @@ impl ListGizmo {
             return;
         }
         self.scroll.reset();
-        self.pop_to_root = true;
+        // Collapse intermediate levels so the transition goes directly from the
+        // current level to root, rather than stepping through each one.
+        if self.stack.len() > 2 {
+            let current = self.stack.pop().unwrap();
+            self.stack.truncate(1);
+            self.stack.push(current);
+        }
         self.level_transition =
             LevelTransitionState::TransitioningOut(Transition::new(false, LEVEL_TRANSITION_TIME));
     }
