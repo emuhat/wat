@@ -212,7 +212,8 @@ impl ButtonGizmo {
 
             // Then the alpha-blended pressed on top of it
             let pc = final_pressed_color;
-            let color = Color::from_argb(transition.alpha(), pc.r(), pc.g(), pc.b());
+            let alpha = ((transition.value() * pc.a() as f32).round() as u8).min(pc.a());
+            let color = Color::from_argb(alpha, pc.r(), pc.g(), pc.b());
             rect_paint.set_color(color);
             canvas.draw_circle(center, radius, &rect_paint);
         } else {
@@ -271,7 +272,8 @@ impl ButtonGizmo {
 
             // Then the alpha-blended pressed on top of it
             let pc = final_pressed_color;
-            let color = Color::from_argb(transition.alpha(), pc.r(), pc.g(), pc.b());
+            let alpha = ((transition.value() * pc.a() as f32).round() as u8).min(pc.a());
+            let color = Color::from_argb(alpha, pc.r(), pc.g(), pc.b());
             rect_paint.set_color(color);
             canvas.draw_rrect(rrect, &rect_paint);
         } else {
@@ -452,7 +454,7 @@ impl ButtonGizmo {
         // once. `long_press_fired` both prevents re-firing and tells `ungrab`
         // to swallow the click on release. Set the flag before invoking the
         // callback so a re-entrant call sees the press as already consumed.
-        if self.pressed && !self.long_press_fired {
+        if self.pressed && !self.long_press_fired && self.on_long_press.is_some() {
             if let Some(at) = self.pressed_at {
                 if at.elapsed().as_secs_f32() >= self.long_press_secs {
                     self.long_press_fired = true;

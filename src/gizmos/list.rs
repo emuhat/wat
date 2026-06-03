@@ -123,7 +123,7 @@ enum LevelTransitionState {
     TransitioningOut(Transition),
 }
 
-struct BackButtonStuff {
+struct ButtonStuff {
     rect: skia_safe::Rect,
     button: Rc<RefCell<ButtonGizmo>>,
     grabbed: bool,
@@ -151,8 +151,12 @@ pub struct ListGizmo {
     scroll: ScrollController,
     header: Option<HeaderInfo>,
     stack: Vec<StackEntry>,
-    back_button: Option<BackButtonStuff>,
+    back_button: Option<ButtonStuff>,
+    home_button: Option<ButtonStuff>,
     level_transition: LevelTransitionState,
+    /// When true, the next TransitioningOut completion truncates the stack to
+    /// the root entry instead of just popping one level (used by home button).
+    pop_to_root: bool,
     /// Set in `find_grab` when the press lands in the disclosure zone of a
     /// `has_disclosure` item. Cleared in `ungrab_internal` after routing.
     disclosure_pressed: bool,
@@ -372,6 +376,15 @@ impl ListGizmo {
                 if let Some(back_button) = &self.back_button {
                     back_button.button.borrow().render_with_rect(
                         &back_button.rect,
+                        &canvas,
+                        &resources,
+                    );
+                    xoff += 60.0;
+                }
+
+                if let Some(home_button) = &self.home_button {
+                    home_button.button.borrow().render_with_rect(
+                        &home_button.rect,
                         &canvas,
                         &resources,
                     );
@@ -626,7 +639,9 @@ impl ListGizmo {
             stack: Vec::with_capacity(5),
             header: None,
             back_button: None,
+            home_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
+            pop_to_root: false,
             disclosure_pressed: false,
             disclosure_selection: false,
         }
@@ -674,52 +689,77 @@ impl ListGizmo {
         g.apply_props(props, resources);
         let list_gizmo = Rc::new(RefCell::new(g));
 
-        // Optionally set up the header and back button
+        // Optionally set up the header and back/home buttons
         if parse_helpers::get_bool_prop(props, "header").unwrap_or(false) {
-            // Setup the header
-            {
-                list_gizmo.borrow_mut().header = Some(HeaderInfo { height: 84.0 });
-            }
-
-            // Back button properties
-            let mut button_props = HashMap::<String, PropType>::new();
-            button_props.insert(
-                "icon".to_string(),
-                PropType::Value("resources/svg/back_chevron.svg".to_string()),
-            );
-            button_props.insert(
-                "tint_color".to_string(),
-                PropType::Color(Color::from_argb(255, 0, 0, 0)),
-            );
+            list_gizmo.borrow_mut().header = Some(HeaderInfo { height: 75.0 });
 
             let list_rect = parse_helpers::get_rect_prop(props);
 
-            // Back button
-            // Centered vertically in the 84px header ((84-60)/2 = 12) with a
-            // bigger tap target than the old 55px button.
-            let bb_rect = Rect::from_xywh(12.0, 12.0, 60.0, 60.0);
-            let bb = ButtonGizmo::from_parsed_with_rect(
-                &button_props,
-                &resources,
-                Some(bb_rect.clone()),
-            );
+            let bb_rect = Rect::from_xywh(12.0, 12.0, 72.0, 72.0);
+            let hb_rect = Rect::from_xywh(list_rect.unwrap().width() - 64.0, 12.0, 72.0, 72.0);
 
-            // Back button callback
-            let list_gizmo_clone = list_gizmo.clone();
-            bb.borrow_mut().set_on_pressed(move || {
-                list_gizmo_clone.borrow_mut().pop_dsh();
+            let bb = Self::make_header_button("resources/svg/back_chevron.svg", &resources, bb_rect);
+            let hb = Self::make_header_button("resources/svg/house.svg", &resources, hb_rect);
+
+            let list_clone = list_gizmo.clone();
+            bb.button.borrow_mut().set_on_pressed(move || {
+                list_clone.borrow_mut().pop_dsh();
             });
 
-            {
-                list_gizmo.borrow_mut().back_button = Some(BackButtonStuff {
-                    rect: bb_rect.clone(),
-                    grabbed: false,
-                    button: bb,
-                });
-            }
+            let list_clone = list_gizmo.clone();
+            hb.button.borrow_mut().set_on_pressed(move || {
+                list_clone.borrow_mut().pop_all_dsh();
+            });
+
+            list_gizmo.borrow_mut().back_button = Some(bb);
+            list_gizmo.borrow_mut().home_button = Some(hb);
         }
 
         list_gizmo
+    }
+
+    fn make_header_button(icon_path: &str, resources: &Resources, rect: Rect) -> ButtonStuff {
+        let mut props = HashMap::<String, PropType>::new();
+        props.insert("icon".to_string(), PropType::Value(icon_path.to_string()));
+        props.insert("tint_color".to_string(), PropType::Color(Color::from_argb(255, 0, 0, 0)));
+        ButtonStuff {
+            rect,
+            grabbed: false,
+            button: ButtonGizmo::from_parsed_with_rect(&props, resources, Some(rect)),
+        }
+    }
+
+    /// Initiate a grab on a header button if `pt` lands inside its rect.
+    fn try_grab_header_button(bs: &mut Option<ButtonStuff>, pt: skia_safe::Point, myid: usize) -> Option<usize> {
+        let bs = bs.as_mut()?;
+        if !bs.rect.contains(pt) { return None; }
+        let _ = bs.button.borrow_mut().find_grab(0);
+        bs.grabbed = true;
+        Some(myid)
+    }
+
+    /// Release a grabbed header button, returning its Rc so the caller can
+    /// invoke ungrab outside any list borrow.
+    fn take_grabbed_button(opt: &mut Option<ButtonStuff>) -> Option<Rc<RefCell<ButtonGizmo>>> {
+        let bs = opt.as_mut()?;
+        if !bs.grabbed { return None; }
+        bs.grabbed = false;
+        Some(bs.button.clone())
+    }
+
+    /// Forward a drag to a grabbed header button. Returns true if it was consumed.
+    /// Translates `pt` (list-local) into button-local coords before calling
+    /// `grab_moved_with_rect`, which expects the same local space that
+    /// standalone button grabs use.
+    fn move_grabbed_header_button(opt: &mut Option<ButtonStuff>, pt: skia_safe::Point) -> bool {
+        if let Some(bs) = opt.as_mut() {
+            if bs.grabbed {
+                let local_pt = skia_safe::Point::new(pt.x - bs.rect.left(), pt.y - bs.rect.top());
+                bs.button.borrow_mut().grab_moved_with_rect(&bs.rect, local_pt);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_data_source(&mut self, dsh: DataSourceAndHandler) {
@@ -758,6 +798,10 @@ impl ListGizmo {
             back_button.button.borrow_mut().update();
         }
 
+        if let Some(home_button) = self.home_button.as_mut() {
+            home_button.button.borrow_mut().update();
+        }
+
         let finished = match &mut self.level_transition {
             LevelTransitionState::NotTransitioning => false,
             LevelTransitionState::TransitioningIn(transition)
@@ -768,14 +812,14 @@ impl ListGizmo {
         };
 
         if finished {
-            // If we just finished transitioning out, then pop the data stack
-            if matches!(
-                self.level_transition,
-                LevelTransitionState::TransitioningOut(_)
-            ) {
-                self.stack.pop();
+            if matches!(self.level_transition, LevelTransitionState::TransitioningOut(_)) {
+                if self.pop_to_root {
+                    self.stack.truncate(1);
+                    self.pop_to_root = false;
+                } else {
+                    self.stack.pop();
+                }
             }
-
             self.level_transition = LevelTransitionState::NotTransitioning;
         }
 
@@ -790,22 +834,12 @@ impl ListGizmo {
     }
 
     pub fn ungrab(rc: Rc<RefCell<ListGizmo>>) {
-        // Grab a copy of the BB rc if the back button is currently pressed
-        let mut bb_copy: Option<Rc<RefCell<ButtonGizmo>>> = None;
-        if let Some(back_button) = rc.borrow_mut().back_button.as_mut() {
-            if back_button.grabbed {
-                bb_copy = Some(back_button.button.clone());
-                back_button.grabbed = false;
-            }
-        }
-
-        // Now process the BB ungrab if necessary... at this point the list is NOT borrowed
-        // so we should be able to get away with a list.borrow_mut in the bb callback
-        if let Some(bb) = bb_copy {
-            bb.borrow_mut().ungrab();
-        }
-
-        // Continue on with the rest of the list's ungrab with a mutable borrow of the entire list
+        // Detach any grabbed header buttons before invoking their callbacks —
+        // the callbacks borrow the list mutably, so we must not hold a borrow here.
+        let bb = Self::take_grabbed_button(&mut rc.borrow_mut().back_button);
+        let hb = Self::take_grabbed_button(&mut rc.borrow_mut().home_button);
+        if let Some(b) = bb { b.borrow_mut().ungrab(); }
+        if let Some(h) = hb { h.borrow_mut().ungrab(); }
         rc.borrow_mut().ungrab_internal();
     }
 
@@ -839,12 +873,20 @@ impl ListGizmo {
     }
 
     fn pop_dsh(&mut self) {
-        // If there's only one data source don't pop it
         if self.stack.len() <= 1 {
             return;
         }
-
         self.scroll.reset();
+        self.level_transition =
+            LevelTransitionState::TransitioningOut(Transition::new(false, LEVEL_TRANSITION_TIME));
+    }
+
+    fn pop_all_dsh(&mut self) {
+        if self.stack.len() <= 1 {
+            return;
+        }
+        self.scroll.reset();
+        self.pop_to_root = true;
         self.level_transition =
             LevelTransitionState::TransitioningOut(Transition::new(false, LEVEL_TRANSITION_TIME));
     }
@@ -862,18 +904,14 @@ impl ListGizmo {
             y: in_pt.y - header_height,
         };
 
-        if let Some(back_button) = self.back_button.as_mut() {
-            // Check for back button taps -- only allow if we're not doing a level transition
-            if self.stack.len() > 1
-                && matches!(
-                    self.level_transition,
-                    LevelTransitionState::NotTransitioning
-                )
-                && back_button.rect.contains(in_pt)
-            {
-                let _ = back_button.button.borrow_mut().find_grab(0); // pass a fake ID, doesn't matter
-                back_button.grabbed = true;
-                return Some(myid);
+        if self.stack.len() > 1
+            && matches!(self.level_transition, LevelTransitionState::NotTransitioning)
+        {
+            if let Some(id) = Self::try_grab_header_button(&mut self.back_button, in_pt, myid) {
+                return Some(id);
+            }
+            if let Some(id) = Self::try_grab_header_button(&mut self.home_button, in_pt, myid) {
+                return Some(id);
             }
         }
 
@@ -917,15 +955,8 @@ impl ListGizmo {
     }
 
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, in_pt: skia_safe::Point) {
-        if let Some(back_button) = self.back_button.as_mut() {
-            if back_button.grabbed {
-                back_button
-                    .button
-                    .borrow_mut()
-                    .grab_moved_with_rect(&back_button.rect, in_pt);
-                return;
-            }
-        }
+        if Self::move_grabbed_header_button(&mut self.back_button, in_pt) { return; }
+        if Self::move_grabbed_header_button(&mut self.home_button, in_pt) { return; }
 
         if self.stack.is_empty() {
             return;
