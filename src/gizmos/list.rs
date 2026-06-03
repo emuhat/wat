@@ -370,7 +370,10 @@ impl ListGizmo {
             let line_height = descent - ascent + leading;
             let text_yoff = (header_rect.height() - line_height) * 0.5 - ascent;
 
-            let mut xoff = 15.0;
+            // Margins from the header edges to where the title may extend.
+            // Default to a small inset; buttons on the left/right push these out.
+            let mut left_margin = 15.0_f32;
+            let mut right_margin = 15.0_f32;
 
             if stack_index > 0 {
                 if let Some(back_button) = &self.back_button {
@@ -379,7 +382,7 @@ impl ListGizmo {
                         &canvas,
                         &resources,
                     );
-                    xoff += 60.0;
+                    left_margin = back_button.rect.right() - header_rect.x() + 6.0;
                 }
 
                 if let Some(home_button) = &self.home_button {
@@ -388,13 +391,41 @@ impl ListGizmo {
                         &canvas,
                         &resources,
                     );
-                    xoff += 60.0;
+                    right_margin = header_rect.right() - home_button.rect.left() + 6.0;
                 }
             }
 
+            let title_left = header_rect.x() + left_margin;
+            let title_right = header_rect.right() - right_margin;
+            let available = (title_right - title_left).max(0.0);
+
+            let title = data_source.header_text();
+            let (text_width, _) = primary_font.measure_str(title, Some(&paint));
+
+            let draw_title: String = if text_width <= available {
+                title.to_string()
+            } else {
+                let ellipsis = "…";
+                let (ew, _) = primary_font.measure_str(ellipsis, Some(&paint));
+                let budget = available - ew;
+                let chars: Vec<char> = title.chars().collect();
+                let mut lo = 0usize;
+                let mut hi = chars.len();
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2;
+                    let s: String = chars[..mid].iter().collect();
+                    let (w, _) = primary_font.measure_str(&s, Some(&paint));
+                    if w <= budget { lo = mid; } else { hi = mid - 1; }
+                }
+                format!("{}{}", chars[..lo].iter().collect::<String>(), ellipsis)
+            };
+
+            let (draw_width, _) = primary_font.measure_str(&draw_title, Some(&paint));
+            let text_x = title_left + (available - draw_width) * 0.5;
+
             canvas.draw_str(
-                data_source.header_text(),
-                Point::new(header_rect.x() + xoff, header_rect.y() + text_yoff),
+                &draw_title,
+                Point::new(text_x, header_rect.y() + text_yoff),
                 &primary_font,
                 &paint,
             );
