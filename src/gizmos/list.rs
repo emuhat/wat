@@ -437,6 +437,11 @@ impl ListGizmo {
             Some(h) => h.height,
             None => return 0.0,
         };
+        // When drilled in, always reserve header space so back/home buttons
+        // are positioned correctly even before the title text is known.
+        if stack_index > 0 {
+            return base;
+        }
         match self.stack.get(stack_index) {
             Some(entry) if !entry.dsh.data_source.header_text().is_empty() => base,
             _ => 0.0,
@@ -884,13 +889,21 @@ impl ListGizmo {
         }
     }
 
-    fn push_dsh(&mut self, dsh: DataSourceAndHandler) {
+    pub fn push_dsh(&mut self, dsh: DataSourceAndHandler) {
         self.level_transition =
             LevelTransitionState::TransitioningIn(Transition::new(true, LEVEL_TRANSITION_TIME));
 
         self.stack.push(StackEntry {
             scroll_offset: 0.0,
             dsh: dsh,
+        });
+    }
+
+    pub fn push_dsh_immediate(&mut self, dsh: DataSourceAndHandler) {
+        self.level_transition = LevelTransitionState::NotTransitioning;
+        self.stack.push(StackEntry {
+            scroll_offset: 0.0,
+            dsh,
         });
     }
 
