@@ -23,7 +23,7 @@ const SHADOW_SIGMA: f32 = 10.0;
 /// stays crisp on hi-dpi displays (the canvas is scaled by the device pixel
 /// ratio at draw time). Capped to bound memory; the final fit to the rect
 /// happens at render with mipmapped sampling.
-const SOURCE_OVERSAMPLE: f32 = 3.0;
+pub const SOURCE_OVERSAMPLE: f32 = 3.0;
 
 pub async fn load_and_scale_image(
     source: String,
@@ -196,6 +196,10 @@ impl ImageGizmo {
                 let _ = tx.send(image);
             }
         });
+    }
+
+    pub fn target_size(&self) -> (f32, f32) {
+        (self.target_width, self.target_height)
     }
 
     pub fn nuke_image(&mut self) {
