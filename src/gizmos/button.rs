@@ -64,6 +64,7 @@ pub struct ButtonGizmo {
     /// Optional rounded-rect border stroke. `None` = no border.
     border_color: Option<WatColor>,
     border_width: f32,
+    corner_radius: f32,
 }
 
 impl ButtonGizmo {
@@ -97,6 +98,7 @@ impl ButtonGizmo {
             pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
             border_color: None,
             border_width: 2.0,
+            corner_radius: 20.0,
         }
     }
 
@@ -131,6 +133,7 @@ impl ButtonGizmo {
             .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
         self.border_color = parse_helpers::get_color_prop(props, "border_color", resources);
         self.border_width = parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0);
+        self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(20.0);
         self.shape = match get_string_prop(props, "shape").as_deref() {
             Some("circle") => ButtonShape::Circle,
             _ => ButtonShape::RoundedRect,
@@ -234,7 +237,7 @@ impl ButtonGizmo {
     ) {
         // Define the rect
         // let rect = Rect::from_xywh(100.0, 100.0, 200.0, 100.0);
-        let rrect = RRect::new_rect_xy(rect, 20.0, 20.0); // rounded corners (rx, ry)
+        let rrect = RRect::new_rect_xy(rect, self.corner_radius, self.corner_radius);
 
         // Draw drop shadow
         if self.shadow {
