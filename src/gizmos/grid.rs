@@ -46,6 +46,26 @@ pub trait GridDataTrait {
     /// Optional hook if the data source wants to precompute anything based
     /// on the current grid rect. Called once per render.
     fn ensure_layout(&self, _resources: &Resources, _rect: &Rect) {}
+
+    // --- Header rows ---
+    // Full-width rows rendered above the cell grid, scrolling with content.
+    // Default implementation returns 0 headers, so existing data sources
+    // need no changes.
+
+    fn header_count(&self) -> usize { 0 }
+
+    fn header_height(&self, _index: usize) -> f32 { 60.0 }
+
+    fn render_header(
+        &self,
+        _canvas: &skia_safe::canvas::Canvas,
+        _resources: &Resources,
+        _index: usize,
+        _rect: &Rect,
+        _selection_alpha: u8,
+    ) {}
+
+    fn is_header_selectable(&self, _index: usize) -> bool { true }
 }
 
 pub struct GridGizmo {
@@ -73,6 +93,7 @@ pub struct GridGizmo {
     scroll_offset: f32,
     data_source: Option<Rc<dyn GridDataTrait>>,
     on_selected: Option<Box<dyn FnMut(usize)>>,
+    on_header_selected: Option<Box<dyn FnMut(usize)>>,
 }
 
 impl GridGizmo {
@@ -95,6 +116,7 @@ impl GridGizmo {
             scroll_offset: 0.0,
             data_source: None,
             on_selected: None,
+            on_header_selected: None,
         }
     }
 
@@ -142,6 +164,11 @@ impl GridGizmo {
         self.pressed_text_color.as_ref().map(|c| c.resolve(resources))
     }
 
+    /// Resolved `stroke_color` override (None if the Lua prop wasn't set).
+    pub fn stroke_color_override(&self, resources: &Resources) -> Option<Color> {
+        self.stroke_color.as_ref().map(|c| c.resolve(resources))
+    }
+
     pub fn from_parsed(
         props: &HashMap<String, PropType>,
         resources: &Resources,
@@ -162,6 +189,61 @@ impl GridGizmo {
         F: FnMut(usize) + 'static,
     {
         self.on_selected = Some(Box::new(f));
+    }
+
+    pub fn set_on_header_selected<F>(&mut self, f: F)
+    where
+        F: FnMut(usize) + 'static,
+    {
+        self.on_header_selected = Some(Box::new(f));
+    }
+
+    // --- Header layout helpers ---
+
+    /// Total y-offset consumed by all header rows (including one `cell_gap_y`
+    /// below each header). This value is added to every cell row's y position
+    /// so cells start below all headers, with the same gap as between rows.
+    fn header_block_height(&self) -> f32 {
+        let ds = match self.data_source.as_ref() {
+            Some(d) => d,
+            None => return 0.0,
+        };
+        let n = ds.header_count();
+        if n == 0 {
+            return 0.0;
+        }
+        (0..n).map(|i| ds.header_height(i) + self.cell_gap_y).sum()
+    }
+
+    /// Rect for header `index` in content space (y=0 is content top).
+    fn header_rect(&self, rect: &Rect, index: usize) -> Rect {
+        let ds = self.data_source.as_ref().unwrap();
+        let inner_w = rect.width() - 2.0 * self.padding;
+        let mut y = self.padding;
+        for i in 0..index {
+            y += ds.header_height(i) + self.cell_gap_y;
+        }
+        Rect::from_xywh(self.padding, y, inner_w, ds.header_height(index))
+    }
+
+    /// Hit-test `content_pt` against header rects. Returns the header index
+    /// if the point lands inside a selectable header.
+    fn header_at(&self, rect: &Rect, pt: Point) -> Option<usize> {
+        let ds = self.data_source.as_ref()?;
+        let inner_w = rect.width() - 2.0 * self.padding;
+        let mut y = self.padding;
+        for i in 0..ds.header_count() {
+            let h = ds.header_height(i);
+            if pt.x >= self.padding
+                && pt.x <= self.padding + inner_w
+                && pt.y >= y
+                && pt.y < y + h
+            {
+                return if ds.is_header_selectable(i) { Some(i) } else { None };
+            }
+            y += h + self.cell_gap_y;
+        }
+        None
     }
 
     /// Number of columns that fit in the grid's inner width (or the forced
@@ -204,10 +286,18 @@ impl GridGizmo {
     /// Total content height including top + bottom padding.
     fn content_height(&self, rect: &Rect) -> f32 {
         let r = self.rows(rect);
-        if r == 0 {
+        let hbh = self.header_block_height();
+        if r == 0 && hbh == 0.0 {
             return 0.0;
         }
-        2.0 * self.padding + r as f32 * self.cell_height + (r as f32 - 1.0) * self.cell_gap_y
+        // `hbh` includes a trailing gap after the last header. If no cells
+        // follow, subtract that trailing gap so the content ends flush.
+        let cell_section = if r > 0 {
+            r as f32 * self.cell_height + (r as f32 - 1.0) * self.cell_gap_y
+        } else {
+            -self.cell_gap_y
+        };
+        2.0 * self.padding + hbh + cell_section
     }
 
     /// Horizontal x-offset that centers the grid of cells within the inner
@@ -228,7 +318,8 @@ impl GridGizmo {
         let col = index % cols;
         let x_start = self.x_start(rect, cols, cell_w);
         let x = x_start + col as f32 * (cell_w + self.cell_gap_x);
-        let y = self.padding + row as f32 * (self.cell_height + self.cell_gap_y);
+        let y = self.padding + self.header_block_height()
+            + row as f32 * (self.cell_height + self.cell_gap_y);
         Rect::from_xywh(x, y, cell_w, self.cell_height)
     }
 
@@ -247,7 +338,7 @@ impl GridGizmo {
         let row_stride = self.cell_height + self.cell_gap_y;
 
         let dx = pt.x - x_start;
-        let dy = pt.y - self.padding;
+        let dy = pt.y - self.padding - self.header_block_height();
         if dx < 0.0 || dy < 0.0 {
             return None;
         }
@@ -283,8 +374,9 @@ impl GridGizmo {
         if row_stride <= 0.0 {
             return (0, total_rows);
         }
-        let first_f = ((top_c - self.padding) / row_stride).floor();
-        let last_f = ((bot_c - self.padding) / row_stride).floor();
+        let cell_y_start = self.padding + self.header_block_height();
+        let first_f = ((top_c - cell_y_start) / row_stride).floor();
+        let last_f = ((bot_c - cell_y_start) / row_stride).floor();
         let first = first_f.max(0.0) as usize;
         let last = ((last_f.max(0.0) as usize) + 1).min(total_rows);
         (first.min(total_rows), last)
@@ -327,6 +419,27 @@ impl GridGizmo {
         canvas.translate((0.0, self.scroll_offset));
 
         let selection = self.scroll.selection_visual();
+        let n_cells = ds.len();
+        let content_top = -self.scroll_offset;
+        let content_bot = content_top + rect.height();
+
+        // --- Header rows ---
+        for i in 0..ds.header_count() {
+            let hr = self.header_rect(rect, i);
+            if hr.bottom() < content_top || hr.top() > content_bot {
+                continue;
+            }
+            let encoded = n_cells + i;
+            let selection_alpha = match &selection {
+                SelectionVisual::Preselecting { index, alpha } if *index == encoded => *alpha,
+                SelectionVisual::Selecting { index } if *index == encoded => 255,
+                SelectionVisual::Postselecting { index, alpha } if *index == encoded => *alpha,
+                _ => 0,
+            };
+            ds.render_header(canvas, resources, i, &hr, selection_alpha);
+        }
+
+        // --- Grid cells ---
         let cols = self.columns(rect);
         let (first_row, last_row) = self.visible_rows(rect);
         let n = ds.len();
@@ -436,13 +549,19 @@ impl GridGizmo {
             x: in_pt.x,
             y: in_pt.y - self.scroll_offset,
         };
+        // Headers are encoded as n_cells + header_index so they never collide
+        // with cell indices in the scroll controller's hit tracking.
+        let n_cells = self.data_source.as_ref().map(|d| d.len()).unwrap_or(0);
         let hit = self
-            .cell_at(&rect, content_pt)
-            .filter(|idx| {
-                self.data_source
-                    .as_ref()
-                    .map(|d| d.is_selectable(*idx))
-                    .unwrap_or(false)
+            .header_at(&rect, content_pt)
+            .map(|hi| n_cells + hi)
+            .or_else(|| {
+                self.cell_at(&rect, content_pt).filter(|idx| {
+                    self.data_source
+                        .as_ref()
+                        .map(|d| d.is_selectable(*idx))
+                        .unwrap_or(false)
+                })
             });
         if self.scroll.press(in_pt, hit, self.scroll_offset) {
             Some(myid)
@@ -461,7 +580,12 @@ impl GridGizmo {
 
     pub fn ungrab(&mut self) {
         if let Some(idx) = self.scroll.release() {
-            if let Some(cb) = self.on_selected.as_mut() {
+            let n_cells = self.data_source.as_ref().map(|d| d.len()).unwrap_or(0);
+            if idx >= n_cells {
+                if let Some(cb) = self.on_header_selected.as_mut() {
+                    cb(idx - n_cells);
+                }
+            } else if let Some(cb) = self.on_selected.as_mut() {
                 cb(idx);
             }
         }
