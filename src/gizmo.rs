@@ -116,6 +116,9 @@ impl Gizmo {
                 // beyond clearing it; their value stays where it is.
                 rc.borrow_mut().pressed = false;
             }
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
+                rc.borrow_mut().cancel_grab()
+            }
             _ => {}
         }
     }
@@ -196,6 +199,9 @@ impl Gizmo {
             Gizmo::List(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::Grid(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
             Gizmo::Slider(rc) => rc.borrow_mut().grab_moved(nodevec, myid, pt),
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
+                rc.borrow_mut().grab_moved(nodevec, myid, pt)
+            }
             _ => {}
         }
     }

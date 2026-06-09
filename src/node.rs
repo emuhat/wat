@@ -4,8 +4,7 @@ use crate::color::WatColor;
 use crate::gizmo::Gizmo;
 use crate::parse_helpers;
 use anyhow::anyhow;
-use skia_safe::Contains;
-use skia_safe::Paint;
+use skia_safe::{Contains, Paint, Point, Shader, TileMode};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -35,12 +34,20 @@ pub struct FlexContainerProps {
     pub gap: f32,
 }
 
+pub struct BackgroundGradient {
+    pub color0: WatColor,
+    pub color1: WatColor,
+    pub point0: Option<Point>,
+    pub point1: Option<Point>,
+}
+
 pub struct WatNode {
     pub gizmo_node: Gizmo,
     pub parent_index: Option<usize>,
     pub rect: skia_safe::Rect,
     pub has_explicit_rect: bool,
     pub background_color: Option<WatColor>,
+    pub background_gradient: Option<BackgroundGradient>,
     pub id: Option<String>,
     pub child_indices: Vec<usize>,
     /// If this node is a flex container (row/column), its layout properties.
@@ -102,6 +109,16 @@ impl WatNode {
             rect: explicit_rect.unwrap_or(skia_safe::Rect::new_empty()),
             has_explicit_rect: explicit_rect.is_some(),
             background_color: parse_helpers::get_color_prop(props, "background_color", resources),
+            background_gradient: {
+                let c0 = parse_helpers::get_color_prop(props, "background_gradient_color0", resources);
+                let c1 = parse_helpers::get_color_prop(props, "background_gradient_color1", resources);
+                c0.zip(c1).map(|(color0, color1)| BackgroundGradient {
+                    color0,
+                    color1,
+                    point0: parse_helpers::get_point_prop(props, "background_gradient_point0"),
+                    point1: parse_helpers::get_point_prop(props, "background_gradient_point1"),
+                })
+            },
             child_indices: vec![],
             flex_container: None,
             flex_props,
@@ -151,9 +168,27 @@ impl WatNode {
 
     pub fn render_bg(&self, canvas: &skia_safe::canvas::Canvas, resources: &Resources) {
         if let Some(bgcolor) = &self.background_color {
-            let mut debug_paint = Paint::default();
-            debug_paint.set_color(bgcolor.resolve(&resources));
-            canvas.draw_rect(self.rect, &debug_paint);
+            let mut paint = Paint::default();
+            paint.set_color(bgcolor.resolve(&resources));
+            canvas.draw_rect(self.rect, &paint);
+        }
+        if let Some(grad) = &self.background_gradient {
+            let rect = &self.rect;
+            let pt0 = grad.point0.unwrap_or_else(|| Point::new(rect.left(), rect.top()));
+            let pt1 = grad.point1.unwrap_or_else(|| Point::new(rect.left(), rect.bottom()));
+            let colors = [grad.color0.resolve(resources), grad.color1.resolve(resources)];
+            if let Some(shader) = Shader::linear_gradient(
+                (pt0, pt1),
+                colors.as_ref(),
+                None,
+                TileMode::Clamp,
+                None,
+                None,
+            ) {
+                let mut paint = Paint::default();
+                paint.set_shader(shader);
+                canvas.draw_rect(self.rect, &paint);
+            }
         }
     }
 

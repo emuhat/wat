@@ -1,7 +1,10 @@
 use crate::base::PropType;
 use crate::base::Resources;
+use crate::color::WatColor;
+use crate::helpers::pressable::Pressable;
 use crate::node::WatNode;
 use crate::parse_helpers;
+use skia_safe::{Color, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -12,7 +15,9 @@ fn f32_to_u8(value: f32) -> u8 {
 
 pub struct FrameGizmo {
     pub alpha: Option<f32>,
-    on_pressed: Option<Box<dyn FnMut()>>,
+    pressed_color: WatColor,
+    corner_radius: f32,
+    pub pressable: Pressable,
 }
 
 impl FrameGizmo {
@@ -23,7 +28,6 @@ impl FrameGizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
-        // Push a layer alpha if one was specified
         if let Some(alpha) = self.alpha {
             canvas.save_layer_alpha(None, f32_to_u8(alpha) as u32);
         }
@@ -32,12 +36,18 @@ impl FrameGizmo {
         let rect = &me.rect;
         me.render_bg(canvas, &resources);
 
-        // clip and recurse for all children
         canvas.save();
         canvas.translate((rect.left(), rect.top()));
-        // canvas.clip_rect(rect.with_offset(root), skia_safe::ClipOp::Intersect, true);
 
-        // let new_root = Point::new(rect.left(), rect.top()).add(root);
+        // Press-flash overlay sits between the frame's own background
+        // (render_bg / background_gradient) and its children, so content
+        // (text, icons, images) remains fully visible on top of the flash.
+        if self.pressable.has_handler() || self.pressable.transition.is_some() {
+            let local_rect = Rect::from_xywh(0.0, 0.0, rect.width(), rect.height());
+            let pressed_color = self.pressed_color.resolve(resources);
+            self.pressable.render_overlay(canvas, &local_rect, self.corner_radius, pressed_color);
+        }
+
         for cindex in &me.child_indices {
             nodevec[*cindex]
                 .gizmo_node
@@ -46,13 +56,14 @@ impl FrameGizmo {
 
         canvas.restore();
 
-        // Pop the alpha layer if present
         if self.alpha.is_some() {
             canvas.restore();
         }
     }
 
-    pub fn update(&self, nodevec: &Vec<WatNode>, myid: usize) {
+    pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {
+        self.pressable.update();
+
         let me = &nodevec[myid];
         for cindex in &me.child_indices {
             let cnode = &nodevec[*cindex];
@@ -74,17 +85,11 @@ impl FrameGizmo {
         }
 
         // Iterate children in REVERSE order so the last-rendered (topmost,
-        // visually on top) child is tested first. Children are rendered
-        // front-to-back in child_indices order, so the last child is
-        // rendered on top and should claim overlapping grabs before its
-        // older siblings. Without this, an overlay like the hoisted modal
-        // root gets bypassed by the main content underneath it.
+        // visually on top) child is tested first.
         for child_node_index in me.child_indices.iter().rev() {
             let child = &nodevec[*child_node_index];
 
-            // Check and see if the point is in this child's rect
             if let Some(xf_point) = child.check_and_transform_point(pt) {
-                // If so, recurse and return if we got a hit
                 let maybe_grabbed =
                     child
                         .gizmo_node
@@ -96,25 +101,31 @@ impl FrameGizmo {
         }
 
         // If this frame has a tap handler and no child claimed the grab,
-        // claim it ourselves so `ungrab` can fire the callback.
-        if self.on_pressed.is_some() {
-            return Some(myid);
+        // claim it and start the press animation.
+        if self.pressable.has_handler() {
+            return self.pressable.find_grab(myid);
         }
 
-        None // nothing grabbed
+        None
     }
 
     pub fn ungrab(&mut self) {
-        if let Some(cb) = &mut self.on_pressed {
-            cb();
-        }
+        self.pressable.ungrab();
+    }
+
+    pub fn cancel_grab(&mut self) {
+        self.pressable.cancel_grab();
+    }
+
+    pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {
+        self.pressable.grab_moved_with_rect(&nodevec[myid].rect, pt);
     }
 
     pub fn set_on_pressed<F>(&mut self, f: F)
     where
         F: FnMut() + 'static,
     {
-        self.on_pressed = Some(Box::new(f));
+        self.pressable.set_on_pressed(f);
     }
 }
 
@@ -122,16 +133,21 @@ impl FrameGizmo {
     fn new_empty() -> Self {
         Self {
             alpha: None,
-            on_pressed: None,
+            pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
+            corner_radius: 0.0,
+            pressable: Pressable::new(),
         }
     }
 
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
-        _resources: &crate::base::Resources,
+        resources: &crate::base::Resources,
     ) {
         self.alpha = parse_helpers::get_f32_prop(props, "alpha");
+        self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
+            .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
+        self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(0.0);
     }
 
     pub fn from_parsed(

@@ -1,5 +1,6 @@
 pub mod blend;
 pub mod marquee;
+pub mod pressable;
 pub mod scroll;
 pub mod smoother;
 pub mod svg;
