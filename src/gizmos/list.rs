@@ -616,20 +616,55 @@ impl ListGizmo {
         canvas.restore();
 
         if !self.stack.is_empty() {
-            let scroll_offset = self.cur_scroll_offset();
             let header_height = self.effective_header_height();
             let scroll_view_height = full_rect.height() - header_height;
-            let pure_content_height = Self::content_height(
-                self.stack.last().unwrap().dsh.data_source.as_ref(),
-            );
+
+            // During TransitioningOut we show the *incoming* (previous) level's
+            // shadows fading in, so they're fully present the moment the
+            // transition finishes — no pop. For TransitioningIn and the
+            // at-rest state we use the top-of-stack (current/new level).
+            let (scroll_offset, content_height, alpha_scale) =
+                match &self.level_transition {
+                    LevelTransitionState::NotTransitioning => {
+                        let entry = self.stack.last().unwrap();
+                        (
+                            entry.scroll_offset,
+                            Self::content_height(entry.dsh.data_source.as_ref()),
+                            1.0f32,
+                        )
+                    }
+                    LevelTransitionState::TransitioningIn(t) => {
+                        let entry = self.stack.last().unwrap();
+                        (
+                            entry.scroll_offset,
+                            Self::content_height(entry.dsh.data_source.as_ref()),
+                            t.value(),
+                        )
+                    }
+                    LevelTransitionState::TransitioningOut(t) => {
+                        // Use the incoming (previous) level when available so
+                        // its shadows fade in rather than popping after the pop.
+                        if self.stack.len() >= 2 {
+                            let prev = &self.stack[self.stack.len() - 2];
+                            (
+                                prev.scroll_offset,
+                                Self::content_height(prev.dsh.data_source.as_ref()),
+                                1.0 - t.value(),
+                            )
+                        } else {
+                            let entry = self.stack.last().unwrap();
+                            (
+                                entry.scroll_offset,
+                                Self::content_height(entry.dsh.data_source.as_ref()),
+                                t.value(),
+                            )
+                        }
+                    }
+                };
+
             let scroll_top = (-scroll_offset).max(0.0);
             let scroll_bottom =
-                (pure_content_height + scroll_offset - scroll_view_height).max(0.0);
-            let alpha_scale = match &self.level_transition {
-                LevelTransitionState::NotTransitioning => 1.0,
-                LevelTransitionState::TransitioningIn(t)
-                | LevelTransitionState::TransitioningOut(t) => t.value(),
-            };
+                (content_height + scroll_offset - scroll_view_height).max(0.0);
             scroll::render_scroll_shadows(
                 canvas,
                 full_rect,
