@@ -36,6 +36,7 @@ const COMMIT_EPSILON: f32 = 0.0005;
 
 pub struct SliderGizmo {
     pub bar_fill_color: WatColor,
+    pub bar_elapsed_color: Option<WatColor>,
     pub bar_stroke_color: WatColor,
     pub knob_fill_color: WatColor,
     pub knob_stroke_color: WatColor,
@@ -43,6 +44,7 @@ pub struct SliderGizmo {
     pub knob_pressed_stroke_color: WatColor,
     pub knob_radius: f32,
     pub knob_stroke_width: f32,
+    pub show_knob: bool,
     pub slider_pos: f32,
     pub pressed: bool,
     on_value_changed: Option<Box<dyn FnMut(f32)>>,
@@ -66,6 +68,9 @@ impl SliderGizmo {
         myid: usize,
         pt: skia_safe::Point,
     ) -> Option<usize> {
+        if !self.show_knob {
+            return None;
+        }
         // Jump to the press location (no easing on the initial grab) and clear
         // any stale motion, so the thumb snaps to the finger and the drag eases
         // from there.
@@ -136,27 +141,52 @@ impl SliderGizmo {
         let y = rect.top() + rect.height() / 2.0;
 
         let w = rect.width();
-        let rect = Rect::from_xywh(x, y - h / 2.0, w, h);
+        let bar_rect = Rect::from_xywh(x, y - h / 2.0, w, h);
 
-        // ----- rounded rectangle -----
+        // ----- bar -----
         let radius = 4.0;
-        let rrect = RRect::new_rect_xy(rect, radius, radius);
+        let r = skia_safe::Vector::new(radius, radius);
+        let z = skia_safe::Vector::new(0.0, 0.0);
         let mut paint = Paint::default();
-        paint.set_color(self.bar_fill_color.resolve(&resources));
         paint.set_anti_alias(true);
-        canvas.draw_rrect(rrect, &paint);
 
-        // Outline (stroke) on top
+        if let Some(elapsed_color) = self.bar_elapsed_color {
+            // Two-tone: left half (elapsed) + right half (remaining).
+            // Each half has rounded outer corners and square inner corners so
+            // the two segments meet cleanly at the thumb position.
+            let pos = self.slider_pos.clamp(0.0, 1.0);
+            let split_x = x + w * pos;
+
+            // Left (elapsed) — round TL/BL, square TR/BR
+            let left_rect = Rect::from_xywh(x, y - h / 2.0, w * pos, h);
+            let left_rrect = RRect::new_rect_radii(left_rect, &[r, z, z, r]);
+            paint.set_color(elapsed_color.resolve(&resources));
+            canvas.draw_rrect(left_rrect, &paint);
+
+            // Right (remaining) — square TL/BL, round TR/BR
+            let right_rect = Rect::from_xywh(split_x, y - h / 2.0, w * (1.0 - pos), h);
+            let right_rrect = RRect::new_rect_radii(right_rect, &[z, r, r, z]);
+            paint.set_color(self.bar_fill_color.resolve(&resources));
+            canvas.draw_rrect(right_rrect, &paint);
+        } else {
+            let rrect = RRect::new_rect_xy(bar_rect, radius, radius);
+            paint.set_color(self.bar_fill_color.resolve(&resources));
+            canvas.draw_rrect(rrect, &paint);
+        }
+
+        // Outline (stroke) on top of full bar
+        let full_rrect = RRect::new_rect_xy(bar_rect, radius, radius);
         let mut stroke_paint = Paint::default();
         stroke_paint.set_color(self.bar_stroke_color.resolve(&resources));
         stroke_paint.set_anti_alias(true);
         stroke_paint.set_style(PaintStyle::Stroke);
         stroke_paint.set_stroke_width(2.0);
-        canvas.draw_rrect(rrect, &stroke_paint);
+        canvas.draw_rrect(full_rrect, &stroke_paint);
 
-        let xoff = rect.width() * self.slider_pos.clamp(0.0, 1.0);
-
-        self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), self.knob_radius);
+        if self.show_knob {
+            let xoff = w * self.slider_pos.clamp(0.0, 1.0);
+            self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), self.knob_radius);
+        }
     }
 
     fn point_to_norm(&self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) -> f32 {
@@ -213,6 +243,7 @@ impl SliderGizmo {
     fn new_empty() -> Self {
         Self {
             bar_fill_color: WatColor::from(Color::GREEN),
+            bar_elapsed_color: None,
             bar_stroke_color: WatColor::from(Color::RED),
             knob_fill_color: WatColor::from(Color::BLUE),
             knob_stroke_color: WatColor::from(Color::BLUE),
@@ -220,6 +251,7 @@ impl SliderGizmo {
             knob_pressed_stroke_color: WatColor::from(Color::BLUE),
             knob_radius: 15.0,
             knob_stroke_width: 2.0,
+            show_knob: true,
             slider_pos: 0.2,
             pressed: false,
             on_value_changed: None,
@@ -244,8 +276,10 @@ impl SliderGizmo {
     ) {
         self.bar_fill_color = parse_helpers::get_color_prop(props, "bar_fill_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::GREEN));
+        self.bar_elapsed_color = parse_helpers::get_color_prop(props, "bar_elapsed_color", resources);
         self.bar_stroke_color = parse_helpers::get_color_prop(props, "bar_stroke_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::RED));
+        self.show_knob = parse_helpers::get_bool_prop(props, "show_knob").unwrap_or(true);
         self.knob_fill_color = parse_helpers::get_color_prop(props, "knob_fill_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::BLUE));
         self.knob_stroke_color =
