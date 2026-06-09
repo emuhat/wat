@@ -72,6 +72,10 @@ pub struct WatNode {
     /// If true, this node and its subtree are skipped by flex layout, render,
     /// hit-testing, and update ticks. Set from Lua via `hidden = true`.
     pub hidden: bool,
+    /// Expands the hit-test rect by this many pixels on all sides without
+    /// changing the visual rect. Useful for small buttons that need a larger
+    /// touch target. Defaults to 0.
+    pub hit_margin: f32,
 }
 
 impl WatNode {
@@ -128,6 +132,7 @@ impl WatNode {
             closes: parse_helpers::get_bool_prop(props, "closes").unwrap_or(false),
             absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
             hidden: parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false),
+            hit_margin: parse_helpers::get_f32_prop(props, "hit_margin").unwrap_or(0.0),
         }
     }
 
@@ -151,7 +156,14 @@ impl WatNode {
 
     pub fn check_and_transform_point(&self, pt: skia_safe::Point) -> Option<skia_safe::Point> {
         let rect = &self.rect;
-        if rect.contains(pt) {
+        let m = self.hit_margin;
+        let hit_rect = skia_safe::Rect::from_ltrb(
+            rect.left() - m,
+            rect.top() - m,
+            rect.right() + m,
+            rect.bottom() + m,
+        );
+        if hit_rect.contains(pt) {
             Some(skia_safe::Point::new(pt.x - rect.left(), pt.y - rect.top()))
         } else {
             None
