@@ -84,6 +84,7 @@ pub struct ImageGizmo {
     empty_stroke_color: WatColor,
     target_width: f32,
     target_height: f32,
+    corner_radius: f32,
 }
 
 impl ImageGizmo {
@@ -98,10 +99,7 @@ impl ImageGizmo {
 
         let rect = &nodevec[myid].rect;
 
-        // rounded version
-        let corner_radius_x = 15.0;
-        let corner_radius_y = 15.0;
-        let rrect = RRect::new_rect_xy(rect, corner_radius_x, corner_radius_y);
+        let rrect = RRect::new_rect_xy(rect, self.corner_radius, self.corner_radius);
 
         if let Some(image) = &self.image {
             // The decoded image is kept larger than the rect; scale it down to
@@ -215,6 +213,7 @@ impl ImageGizmo {
             target_height: 128.0,
             shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
             empty_stroke_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
+            corner_radius: 15.0,
         }
     }
 
@@ -237,6 +236,7 @@ impl ImageGizmo {
         self.empty_stroke_color =
             parse_helpers::get_color_prop(props, "empty_stroke_color", resources)
                 .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+        self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(15.0);
     }
 
     pub fn from_parsed(
