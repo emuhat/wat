@@ -348,6 +348,14 @@ impl Gizmo {
         }
     }
 
+    pub fn as_icon(&self) -> std::result::Result<Rc<RefCell<IconGizmo>>, anyhow::Error> {
+        if let Gizmo::Icon(rc) = self {
+            Ok(rc.clone())
+        } else {
+            Err(anyhow!("Not a Gizmo::Icon!"))
+        }
+    }
+
     pub fn as_image(&self) -> std::result::Result<Rc<RefCell<ImageGizmo>>, anyhow::Error> {
         if let Gizmo::Image(rc) = self {
             Ok(rc.clone())

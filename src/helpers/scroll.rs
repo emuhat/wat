@@ -15,7 +15,6 @@ use std::time::Instant;
 pub const KINETIC_DECAY: f32 = 0.97;
 pub const KINETIC_SCROLLING_THRESHOLD: f32 = 50.0;
 pub const SELECTION_TRANSITION_TIME: f32 = 0.2;
-pub const PRESELECTION_TRANSITION_TIME: f32 = 0.1;
 
 /// Distance in pixels the finger must travel before a press converts to a
 /// grab-scroll instead of a selection.
@@ -69,18 +68,12 @@ struct PrePostSelectingState {
     index: usize,
 }
 
-struct PrePreSelectingState {
-    time: Instant,
-    index: usize,
-}
-
 struct SelectingState {
     index: usize,
 }
 
 enum State {
     Idle,
-    PrePreSelecting(PrePreSelectingState),
     PreSelecting(PrePostSelectingState),
     Selecting(SelectingState),
     PostSelecting(PrePostSelectingState),
@@ -147,9 +140,9 @@ impl ScrollController {
     pub fn press(&mut self, pt: Point, hit: Option<usize>, initial_scroll_offset: f32) -> bool {
         let new_state = match &self.state {
             State::Idle | State::PostSelecting(_) => match hit {
-                Some(idx) => State::PrePreSelecting(PrePreSelectingState {
-                    time: Instant::now(),
+                Some(idx) => State::PreSelecting(PrePostSelectingState {
                     index: idx,
+                    transition: Transition::new(true, SELECTION_TRANSITION_TIME),
                 }),
                 None => State::GrabScrolling,
             },
@@ -197,7 +190,7 @@ impl ScrollController {
 
         if y_diff.abs() > SCROLL_DRAG_THRESHOLD {
             match &self.state {
-                State::PrePreSelecting(_) | State::PreSelecting(_) | State::Selecting(_) => {
+                State::PreSelecting(_) | State::Selecting(_) => {
                     self.state = State::GrabScrolling;
                 }
                 _ => {}
@@ -209,7 +202,6 @@ impl ScrollController {
     /// selection callback for that index.
     pub fn release(&mut self) -> Option<usize> {
         let next_idx: Option<usize> = match &self.state {
-            State::PrePreSelecting(s) => Some(s.index),
             State::PreSelecting(s) => Some(s.index),
             State::Selecting(s) => Some(s.index),
             State::GrabScrolling => {
@@ -270,16 +262,6 @@ impl ScrollController {
         }
 
         if let Some(new_state) = match &mut self.state {
-            State::PrePreSelecting(s) => {
-                if s.time.elapsed().as_secs_f32() > PRESELECTION_TRANSITION_TIME {
-                    Some(State::PreSelecting(PrePostSelectingState {
-                        index: s.index,
-                        transition: Transition::new(true, SELECTION_TRANSITION_TIME),
-                    }))
-                } else {
-                    None
-                }
-            }
             State::PreSelecting(s) => {
                 s.transition.update();
                 if s.transition.grab_time.elapsed().as_secs_f32() > SELECTION_TRANSITION_TIME {

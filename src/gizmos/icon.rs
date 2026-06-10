@@ -19,7 +19,7 @@ const ICON_SCALE: f32 = 0.6;
 /// in its native colors (e.g. full-color emojis). Does not participate in
 /// hit testing.
 pub struct IconGizmo {
-    icon: Option<String>,
+    pub icon: Option<String>,
     tint_color: Option<WatColor>,
 }
 
