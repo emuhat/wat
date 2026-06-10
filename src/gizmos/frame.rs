@@ -15,6 +15,7 @@ fn f32_to_u8(value: f32) -> u8 {
 
 pub struct FrameGizmo {
     pub alpha: Option<f32>,
+    pub enabled: bool,
     pressed_color: WatColor,
     corner_radius: f32,
     pub pressable: Pressable,
@@ -102,7 +103,7 @@ impl FrameGizmo {
 
         // If this frame has a tap handler and no child claimed the grab,
         // claim it and start the press animation.
-        if self.pressable.has_handler() {
+        if self.enabled && self.pressable.has_handler() {
             return self.pressable.find_grab(myid);
         }
 
@@ -133,6 +134,7 @@ impl FrameGizmo {
     fn new_empty() -> Self {
         Self {
             alpha: None,
+            enabled: true,
             pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
             corner_radius: 0.0,
             pressable: Pressable::new(),

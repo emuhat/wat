@@ -48,7 +48,7 @@ fn layout_flex_children(nodevec: &mut Vec<WatNode>, container_idx: usize) {
         .child_indices
         .iter()
         .copied()
-        .filter(|&ci| !nodevec[ci].absolute && !nodevec[ci].hidden)
+        .filter(|&ci| !nodevec[ci].absolute && !nodevec[ci].hidden.get())
         .collect();
 
     if child_indices.is_empty() {

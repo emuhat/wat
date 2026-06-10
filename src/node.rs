@@ -5,6 +5,7 @@ use crate::gizmo::Gizmo;
 use crate::parse_helpers;
 use anyhow::anyhow;
 use skia_safe::{Contains, Paint, Point, Shader, TileMode};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -71,7 +72,7 @@ pub struct WatNode {
     pub absolute: bool,
     /// If true, this node and its subtree are skipped by flex layout, render,
     /// hit-testing, and update ticks. Set from Lua via `hidden = true`.
-    pub hidden: bool,
+    pub hidden: Cell<bool>,
     /// Expands the hit-test rect by this many pixels on all sides without
     /// changing the visual rect. Useful for small buttons that need a larger
     /// touch target. Defaults to 0.
@@ -131,7 +132,7 @@ impl WatNode {
             url: parse_helpers::get_string_prop(props, "url"),
             closes: parse_helpers::get_bool_prop(props, "closes").unwrap_or(false),
             absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
-            hidden: parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false),
+            hidden: Cell::new(parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false)),
             hit_margin: parse_helpers::get_f32_prop(props, "hit_margin").unwrap_or(0.0),
         }
     }
@@ -170,8 +171,8 @@ impl WatNode {
         }
     }
 
-    pub fn set_hidden(&mut self, hidden: bool) {
-        self.hidden = hidden;
+    pub fn set_hidden(&self, hidden: bool) {
+        self.hidden.set(hidden);
     }
 
     pub fn debug_name(&self) -> String {

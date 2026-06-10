@@ -56,7 +56,7 @@ impl Gizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
-        if nodevec[myid].hidden {
+        if nodevec[myid].hidden.get() {
             return;
         }
         match self {
@@ -80,7 +80,7 @@ impl Gizmo {
     }
 
     pub fn update(&self, nodevec: &Vec<WatNode>, myid: usize) {
-        if nodevec[myid].hidden {
+        if nodevec[myid].hidden.get() {
             return;
         }
         match self {
@@ -159,7 +159,7 @@ impl Gizmo {
         myid: usize,
         pt: skia_safe::Point,
     ) -> Option<usize> {
-        if nodevec[myid].hidden {
+        if nodevec[myid].hidden.get() {
             return None;
         }
         // First, let the gizmo itself try to find a grab target (which may
