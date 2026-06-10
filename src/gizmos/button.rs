@@ -34,6 +34,7 @@ pub struct ButtonGizmo {
     pub navline_color: Option<WatColor>,
     pub navline: bool,
     tint_color: WatColor,
+    icon_tinted: bool,
     shape: ButtonShape,
     /// Optional SVG icon path. Resolved through `Resources::svg_cache` at
     /// render time — the gizmo never holds the decoded image itself, so
@@ -48,6 +49,7 @@ pub struct ButtonGizmo {
     border_color: Option<WatColor>,
     border_width: f32,
     corner_radius: f32,
+    icon_scale: f32,
     pub pressable: Pressable,
 }
 
@@ -66,6 +68,7 @@ impl ButtonGizmo {
             navline_color: None,
             navline: false,
             tint_color: WatColor::from(Color::WHITE),
+            icon_tinted: true,
             shape: ButtonShape::RoundedRect,
             icon: None,
             shadow_offset_x: 0.0,
@@ -76,6 +79,7 @@ impl ButtonGizmo {
             border_color: None,
             border_width: 2.0,
             corner_radius: 20.0,
+            icon_scale: ICON_SCALE,
             pressable: Pressable::new(),
         }
     }
@@ -97,6 +101,7 @@ impl ButtonGizmo {
         self.navline_color = parse_helpers::get_color_prop(props, "navline_color", resources);
         self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::WHITE));
+        self.icon_tinted = parse_helpers::get_bool_prop(props, "icon_tinted").unwrap_or(true);
         self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
         self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
@@ -109,9 +114,11 @@ impl ButtonGizmo {
         self.shadow = parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false);
         self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
             .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
-        self.border_color = parse_helpers::get_color_prop(props, "border_color", resources);
+        self.border_color = parse_helpers::get_color_prop(props, "border_color", resources)
+            .or_else(|| parse_helpers::get_color_prop(props, "stroke_color", resources));
         self.border_width = parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0);
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(20.0);
+        self.icon_scale = parse_helpers::get_f32_prop(props, "icon_scale").unwrap_or(ICON_SCALE);
         self.shape = match get_string_prop(props, "shape").as_deref() {
             Some("circle") => ButtonShape::Circle,
             _ => ButtonShape::RoundedRect,
@@ -299,24 +306,32 @@ impl ButtonGizmo {
         }
 
         if let Some(path) = self.icon.as_deref() {
-            let tw = (rect.width() * ICON_SCALE) as u32;
-            let th = (rect.height() * ICON_SCALE) as u32;
+            let tw = (rect.width() * self.icon_scale) as u32;
+            let th = (rect.height() * self.icon_scale) as u32;
             if tw > 0 && th > 0 {
                 if let Some(svg) = resources.svg_cache.borrow_mut().get(path, tw, th) {
-                    let mut paint = Paint::default();
-                    paint.set_color_filter(color_filters::blend(
-                        self.tint_color.resolve(&resources),
-                        BlendMode::SrcIn,
-                    ));
-
                     let pad_x = ((rect.width() - svg.width) / 2.0).floor();
                     let pad_y = ((rect.height() - svg.height) / 2.0).floor();
-                    svg.draw_with_tint(
-                        canvas,
-                        rect.left() + pad_x,
-                        rect.top() + pad_y,
-                        Some(&paint),
-                    );
+                    if self.icon_tinted {
+                        let mut paint = Paint::default();
+                        paint.set_color_filter(color_filters::blend(
+                            self.tint_color.resolve(&resources),
+                            BlendMode::SrcIn,
+                        ));
+                        svg.draw_with_tint(
+                            canvas,
+                            rect.left() + pad_x,
+                            rect.top() + pad_y,
+                            Some(&paint),
+                        );
+                    } else {
+                        svg.draw_with_tint(
+                            canvas,
+                            rect.left() + pad_x,
+                            rect.top() + pad_y,
+                            None,
+                        );
+                    }
                 }
             }
         }
