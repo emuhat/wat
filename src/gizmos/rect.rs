@@ -1,12 +1,12 @@
 use crate::base::PropType;
 use crate::color::WatColor;
-use crate::node::WatNode;
+use crate::node::{BackgroundGradient, WatNode};
 use crate::parse_helpers;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use skia_safe::{canvas::SaveLayerRec, image_filters, Canvas, MaskFilter, Paint, PaintStyle, RRect, Rect, TileMode};
+use skia_safe::{canvas::SaveLayerRec, image_filters, Canvas, MaskFilter, Paint, PaintStyle, RRect, Rect, Shader, TileMode};
 
 pub struct RectGizmo {
     pub color: WatColor,
@@ -20,6 +20,11 @@ pub struct RectGizmo {
     // rounded-rect shape, tint with `color` (use a translucent value),
     // then render children inside the layer. `None` = opaque fill.
     pub backdrop_blur: Option<f32>,
+    pub gradient: Option<BackgroundGradient>,
+    pub active: bool,
+    pub active_color: Option<WatColor>,
+    pub active_gradient: Option<BackgroundGradient>,
+    pub active_border_color: Option<WatColor>,
 }
 
 impl RectGizmo {
@@ -99,19 +104,32 @@ impl RectGizmo {
                 canvas.draw_rrect(rrect, &paint);
             }
         } else {
+            let fill_color = if self.active {
+                self.active_color.as_ref().unwrap_or(&self.color)
+            } else {
+                &self.color
+            };
+            let fill_gradient = if self.active { self.active_gradient.as_ref().or(self.gradient.as_ref()) } else { self.gradient.as_ref() };
+            let border = if self.active { self.active_border_color.as_ref().or(self.border_color.as_ref()) } else { self.border_color.as_ref() };
+
             // Fill
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
             paint.set_style(PaintStyle::Fill);
-            paint.set_color(self.color.resolve(resources));
+            paint.set_color(fill_color.resolve(resources));
             canvas.draw_rrect(rrect, &paint);
 
-            // Border
-            if let Some(bc) = self.border_color {
-                paint.set_style(PaintStyle::Stroke);
-                paint.set_stroke_width(self.border_width);
-                paint.set_color(bc.resolve(resources));
-                canvas.draw_rrect(rrect, &paint);
+            // Gradient overlay
+            if let Some(grad) = fill_gradient {
+                let pt0 = grad.point0.unwrap_or_else(|| skia_safe::Point::new(skia_rect.left(), skia_rect.top()));
+                let pt1 = grad.point1.unwrap_or_else(|| skia_safe::Point::new(skia_rect.left(), skia_rect.bottom()));
+                let colors = [grad.color0.resolve(resources), grad.color1.resolve(resources)];
+                if let Some(shader) = Shader::linear_gradient((pt0, pt1), colors.as_ref(), None, TileMode::Clamp, None, None) {
+                    paint.set_color(skia_safe::Color::WHITE);
+                    paint.set_shader(shader);
+                    canvas.draw_rrect(rrect, &paint);
+                    paint.set_shader(None);
+                }
             }
 
             // Clip children to the rounded rect and render
@@ -123,6 +141,16 @@ impl RectGizmo {
                     nodevec[*cindex].gizmo_node.render(nodevec, *cindex, canvas, resources);
                 }
                 canvas.restore();
+            }
+
+            // Border last so it renders on top of children and spans the AA edge cleanly.
+            if let Some(bc) = border {
+                let mut border_paint = Paint::default();
+                border_paint.set_anti_alias(true);
+                border_paint.set_style(PaintStyle::Stroke);
+                border_paint.set_stroke_width(self.border_width);
+                border_paint.set_color(bc.resolve(resources));
+                canvas.draw_rrect(rrect, &border_paint);
             }
         }
     }
@@ -172,6 +200,11 @@ impl RectGizmo {
             shadow_offset: (0.0, 4.0),
             shadow_blur: 8.0,
             backdrop_blur: None,
+            gradient: None,
+            active: false,
+            active_color: None,
+            active_gradient: None,
+            active_border_color: None,
         }
     }
 
@@ -194,6 +227,29 @@ impl RectGizmo {
         );
         self.shadow_blur = parse_helpers::get_f32_prop(props, "shadow_blur").unwrap_or(8.0);
         self.backdrop_blur = parse_helpers::get_f32_prop(props, "backdrop_blur");
+        self.gradient = {
+            let c0 = parse_helpers::get_color_prop(props, "gradient_color0", resources);
+            let c1 = parse_helpers::get_color_prop(props, "gradient_color1", resources);
+            c0.zip(c1).map(|(color0, color1)| BackgroundGradient {
+                color0,
+                color1,
+                point0: parse_helpers::get_point_prop(props, "gradient_point0"),
+                point1: parse_helpers::get_point_prop(props, "gradient_point1"),
+            })
+        };
+        self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
+        self.active_color = parse_helpers::get_color_prop(props, "active_color", resources);
+        self.active_gradient = {
+            let c0 = parse_helpers::get_color_prop(props, "active_gradient_color0", resources);
+            let c1 = parse_helpers::get_color_prop(props, "active_gradient_color1", resources);
+            c0.zip(c1).map(|(color0, color1)| BackgroundGradient {
+                color0,
+                color1,
+                point0: parse_helpers::get_point_prop(props, "active_gradient_point0"),
+                point1: parse_helpers::get_point_prop(props, "active_gradient_point1"),
+            })
+        };
+        self.active_border_color = parse_helpers::get_color_prop(props, "active_border_color", resources);
     }
 
     pub fn from_parsed(

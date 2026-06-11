@@ -47,6 +47,7 @@ pub struct ButtonGizmo {
     pressed_color: WatColor,
     /// Optional rounded-rect border stroke. `None` = no border.
     border_color: Option<WatColor>,
+    active_border_color: Option<WatColor>,
     border_width: f32,
     corner_radius: f32,
     icon_scale: f32,
@@ -77,6 +78,7 @@ impl ButtonGizmo {
             shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
             pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
             border_color: None,
+            active_border_color: None,
             border_width: 2.0,
             corner_radius: 20.0,
             icon_scale: ICON_SCALE,
@@ -116,6 +118,7 @@ impl ButtonGizmo {
             .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
         self.border_color = parse_helpers::get_color_prop(props, "border_color", resources)
             .or_else(|| parse_helpers::get_color_prop(props, "stroke_color", resources));
+        self.active_border_color = parse_helpers::get_color_prop(props, "active_border_color", resources);
         self.border_width = parse_helpers::get_f32_prop(props, "border_width").unwrap_or(2.0);
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(20.0);
         self.icon_scale = parse_helpers::get_f32_prop(props, "icon_scale").unwrap_or(ICON_SCALE);
@@ -179,8 +182,8 @@ impl ButtonGizmo {
             canvas.draw_circle(shadow_offset, radius, &shadow_paint);
         }
 
-        let unpressed_color = if let Some(active_color) = &self.active_color {
-            active_color.resolve(&resources)
+        let unpressed_color = if self.active {
+            self.active_color.as_ref().map(|c| c.resolve(&resources)).unwrap_or(Color::from_argb(0, 0, 0, 0))
         } else {
             Color::from_argb(0, 0, 0, 0)
         };
@@ -231,8 +234,8 @@ impl ButtonGizmo {
             canvas.draw_rrect(shadow_rrect, &shadow_paint);
         }
 
-        let unpressed_color = if let Some(active_color) = &self.active_color {
-            active_color.resolve(&resources)
+        let unpressed_color = if self.active {
+            self.active_color.as_ref().map(|c| c.resolve(&resources)).unwrap_or(Color::from_argb(0, 0, 0, 0))
         } else {
             Color::from_argb(0, 0, 0, 0)
         };
@@ -258,7 +261,12 @@ impl ButtonGizmo {
             canvas.draw_rrect(rrect, &rect_paint);
         }
 
-        if let Some(border_color) = &self.border_color {
+        let effective_border = if self.active {
+            self.active_border_color.as_ref().or(self.border_color.as_ref())
+        } else {
+            self.border_color.as_ref()
+        };
+        if let Some(border_color) = effective_border {
             let mut stroke_paint = Paint::default();
             stroke_paint.set_anti_alias(true);
             stroke_paint.set_style(skia_safe::PaintStyle::Stroke);
