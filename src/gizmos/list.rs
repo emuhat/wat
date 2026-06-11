@@ -84,6 +84,9 @@ pub struct DataSourceAndHandler {
     /// Called in place of `item_handler` when the tap lands in the right-side
     /// disclosure zone and `data_source.has_disclosure(index)` is true.
     pub disclosure_handler: Option<Rc<ItemHandler>>,
+    /// Called when an item is held for longer than the long-press threshold.
+    /// Suppresses the normal `item_handler` for that press.
+    pub long_press_handler: Option<Rc<ItemHandler>>,
     pub data_source: Rc<dyn ListDataTrait>,
 }
 
@@ -95,6 +98,7 @@ impl DataSourceAndHandler {
         DataSourceAndHandler {
             item_handler: Rc::new(RefCell::new(Box::new(item_handler))),
             disclosure_handler: None,
+            long_press_handler: None,
             data_source,
         }
     }
@@ -103,8 +107,17 @@ impl DataSourceAndHandler {
         DataSourceAndHandler {
             item_handler: handler,
             disclosure_handler: None,
+            long_press_handler: None,
             data_source,
         }
+    }
+
+    pub fn with_long_press<F>(mut self, handler: F) -> Self
+    where
+        F: FnMut(usize) -> Option<DataSourceAndHandler> + 'static,
+    {
+        self.long_press_handler = Some(Rc::new(RefCell::new(Box::new(handler))));
+        self
     }
 }
 
@@ -161,6 +174,13 @@ pub struct ListGizmo {
     /// full selection animation so `render_list` can draw the chevron-only
     /// highlight instead of the full-row highlight.
     disclosure_selection: bool,
+    /// Item index of the current press, for long-press detection.
+    pressed_item: Option<usize>,
+    /// Wall-clock time when the current item press started.
+    press_start: Option<std::time::Instant>,
+    /// True once a long-press has fired for the current press; suppresses the
+    /// normal tap handler on release.
+    long_press_fired: bool,
 }
 
 impl ListGizmo {
@@ -711,6 +731,9 @@ impl ListGizmo {
             level_transition: LevelTransitionState::NotTransitioning,
             disclosure_pressed: false,
             disclosure_selection: false,
+            pressed_item: None,
+            press_start: None,
+            long_press_fired: false,
         }
     }
 
@@ -893,6 +916,19 @@ impl ListGizmo {
         let last = self.stack.last_mut().unwrap();
         self.scroll
             .update(view_height, content_height, &mut last.scroll_offset);
+
+        if !self.long_press_fired {
+            if let (Some(idx), Some(start)) = (self.pressed_item, self.press_start) {
+                if start.elapsed().as_secs_f32() >= 0.5 {
+                    self.long_press_fired = true;
+                    self.scroll.cancel_selection();
+                    let lph = self.stack.last().and_then(|e| e.dsh.long_press_handler.clone());
+                    if let Some(lph) = lph {
+                        lph.borrow_mut()(idx);
+                    }
+                }
+            }
+        }
     }
 
     pub fn ungrab(rc: Rc<RefCell<ListGizmo>>) {
@@ -906,14 +942,22 @@ impl ListGizmo {
     }
 
     pub fn ungrab_internal(&mut self) {
-        let next_dsh = if let Some(index) = self.scroll.release() {
-            if self.disclosure_pressed {
-                // Clone the Rc so we don't hold a borrow on self.stack while calling.
-                let dh = self.stack.last().and_then(|e| e.dsh.disclosure_handler.clone());
-                dh.and_then(|dh| dh.borrow_mut()(index))
+        let fired = self.long_press_fired;
+        self.pressed_item = None;
+        self.press_start = None;
+        self.long_press_fired = false;
+
+        let next_dsh = if !fired {
+            if let Some(index) = self.scroll.release() {
+                if self.disclosure_pressed {
+                    let dh = self.stack.last().and_then(|e| e.dsh.disclosure_handler.clone());
+                    dh.and_then(|dh| dh.borrow_mut()(index))
+                } else {
+                    let mut handler = self.cur_stack_mut().dsh.item_handler.borrow_mut();
+                    handler(index)
+                }
             } else {
-                let mut handler = self.cur_stack_mut().dsh.item_handler.borrow_mut();
-                handler(index)
+                None
             }
         } else {
             None
@@ -1022,6 +1066,10 @@ impl ListGizmo {
                 None
             }
         };
+
+        self.pressed_item = hit;
+        self.press_start = hit.map(|_| std::time::Instant::now());
+        self.long_press_fired = false;
 
         if self.scroll.press(pt, hit, cur_scroll_offset) {
             Some(myid)

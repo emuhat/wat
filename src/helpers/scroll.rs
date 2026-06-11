@@ -198,6 +198,13 @@ impl ScrollController {
         }
     }
 
+    /// Cancel the current press without firing any selection callback. Used
+    /// when a long-press has been detected and the normal tap should be suppressed.
+    pub fn cancel_selection(&mut self) {
+        self.state = State::Idle;
+        self.grab_data = None;
+    }
+
     /// Pointer released. Returns `Some(index)` if the caller should fire its
     /// selection callback for that index.
     pub fn release(&mut self) -> Option<usize> {

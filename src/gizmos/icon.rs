@@ -3,7 +3,7 @@ use crate::base::Resources;
 use crate::color::WatColor;
 use crate::node::WatNode;
 use crate::parse_helpers;
-use crate::parse_helpers::get_string_prop;
+use crate::parse_helpers::{get_f32_prop, get_string_prop};
 use skia_safe::{color_filters, BlendMode, Paint};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,9 +18,13 @@ const ICON_SCALE: f32 = 0.6;
 /// that color — good for monochrome glyphs. If omitted, the SVG renders
 /// in its native colors (e.g. full-color emojis). Does not participate in
 /// hit testing.
+const GLOW_SIGMA: f32 = 4.0;
+
 pub struct IconGizmo {
     pub icon: Option<String>,
     tint_color: Option<WatColor>,
+    glow_color: Option<WatColor>,
+    glow_sigma: f32,
 }
 
 impl IconGizmo {
@@ -47,17 +51,29 @@ impl IconGizmo {
         let pad_y = ((rect.height() - svg.height) / 2.0).floor();
         let x = rect.left() + pad_x;
         let y = rect.top() + pad_y;
-        match &self.tint_color {
-            Some(tint) => {
-                let mut paint = Paint::default();
-                paint.set_color_filter(color_filters::blend(
-                    tint.resolve(resources),
-                    BlendMode::SrcIn,
-                ));
-                svg.draw_with_tint(canvas, x, y, Some(&paint));
+
+        let tint_paint = self.tint_color.as_ref().map(|tint| {
+            let mut paint = Paint::default();
+            paint.set_color_filter(color_filters::blend(
+                tint.resolve(resources),
+                BlendMode::SrcIn,
+            ));
+            paint
+        });
+
+        match &self.glow_color {
+            Some(glow) => {
+                svg.draw_with_glow(
+                    canvas,
+                    x,
+                    y,
+                    glow.resolve(resources),
+                    self.glow_sigma,
+                    tint_paint.as_ref(),
+                );
             }
             None => {
-                svg.draw_with_tint(canvas, x, y, None);
+                svg.draw_with_tint(canvas, x, y, tint_paint.as_ref());
             }
         }
     }
@@ -66,6 +82,8 @@ impl IconGizmo {
         Self {
             icon: None,
             tint_color: None,
+            glow_color: None,
+            glow_sigma: GLOW_SIGMA,
         }
     }
 
@@ -75,6 +93,8 @@ impl IconGizmo {
         resources: &Resources,
     ) {
         self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources);
+        self.glow_color = parse_helpers::get_color_prop(props, "glow_color", resources);
+        self.glow_sigma = get_f32_prop(props, "glow_sigma").unwrap_or(GLOW_SIGMA);
         self.icon = get_string_prop(props, "icon");
     }
 

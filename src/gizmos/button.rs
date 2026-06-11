@@ -61,7 +61,7 @@ impl ButtonGizmo {
             text_color: WatColor::from(Color::BLACK),
             text_size: 24.0,
             font_index: None,
-            active: false,
+            active: true,
             enabled: true,
             visible: true,
             shadow: false,
@@ -106,7 +106,7 @@ impl ButtonGizmo {
         self.icon_tinted = parse_helpers::get_bool_prop(props, "icon_tinted").unwrap_or(true);
         self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
-        self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
+        self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(true);
         self.enabled = parse_helpers::get_bool_prop(props, "enabled").unwrap_or(true);
         self.visible = parse_helpers::get_bool_prop(props, "visible").unwrap_or(true);
         self.shadow_offset_x = parse_helpers::get_f32_prop(props, "shadow_offset_x").unwrap_or(0.0);

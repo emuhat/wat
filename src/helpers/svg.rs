@@ -5,11 +5,13 @@ use resvg::usvg;
 use resvg::Tree as ResvgTree; // Also use resvg's re-exported usvg
 use skia_safe::AlphaType;
 use skia_safe::Canvas;
+use skia_safe::Color;
 use skia_safe::ColorType;
 use skia_safe::Data;
 use skia_safe::Image;
 use skia_safe::ImageInfo;
 use skia_safe::Paint;
+use skia_safe::image_filters;
 
 pub struct LoadedSvg {
     image: Image, // Final pre-rendered Skia image
@@ -82,6 +84,30 @@ impl LoadedSvg {
         canvas.save();
         canvas.translate((x, y));
         canvas.draw_image(&self.image, (0, 0), paint);
+        canvas.restore();
+    }
+
+    /// Like `draw_with_tint` but adds a drop-shadow glow behind the image.
+    /// `paint` may carry a color filter (e.g. SrcIn tint); the glow image
+    /// filter is layered on top of whatever is already in it.
+    pub fn draw_with_glow(
+        &self,
+        canvas: &Canvas,
+        x: f32,
+        y: f32,
+        glow_color: Color,
+        sigma: f32,
+        paint: Option<&Paint>,
+    ) {
+        let mut p = paint.cloned().unwrap_or_default();
+        if let Some(filter) =
+            image_filters::drop_shadow((0.0, 0.0), (sigma, sigma), glow_color, None, None, None)
+        {
+            p.set_image_filter(filter);
+        }
+        canvas.save();
+        canvas.translate((x, y));
+        canvas.draw_image(&self.image, (0, 0), Some(&p));
         canvas.restore();
     }
 }
