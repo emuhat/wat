@@ -188,22 +188,21 @@ impl ButtonGizmo {
         let final_pressed_color = self.pressed_color.resolve(&resources);
 
         let mut rect_paint = Paint::default();
-        if let Some(transition) = &self.pressable.transition {
-            rect_paint.set_anti_alias(true);
-            rect_paint.set_color(unpressed_color);
-            canvas.draw_circle(center, radius, &rect_paint);
+        rect_paint.set_anti_alias(true);
+        rect_paint.set_color(unpressed_color);
+        canvas.draw_circle(center, radius, &rect_paint);
 
+        let pressed_alpha = if let Some(transition) = &self.pressable.transition {
             let pc = final_pressed_color;
-            let alpha = ((transition.value() * pc.a() as f32).round() as u8).min(pc.a());
-            let color = Color::from_argb(alpha, pc.r(), pc.g(), pc.b());
-            rect_paint.set_color(color);
-            canvas.draw_circle(center, radius, &rect_paint);
+            ((transition.value() * pc.a() as f32).round() as u8).min(pc.a())
+        } else if self.pressable.pressed {
+            final_pressed_color.a()
         } else {
-            rect_paint.set_color(if self.pressable.pressed {
-                final_pressed_color
-            } else {
-                unpressed_color
-            });
+            0
+        };
+        if pressed_alpha > 0 {
+            let pc = final_pressed_color;
+            rect_paint.set_color(Color::from_argb(pressed_alpha, pc.r(), pc.g(), pc.b()));
             canvas.draw_circle(center, radius, &rect_paint);
         }
     }
@@ -241,22 +240,21 @@ impl ButtonGizmo {
         let final_pressed_color = self.pressed_color.resolve(&resources);
 
         let mut rect_paint = Paint::default();
-        if let Some(transition) = &self.pressable.transition {
-            rect_paint.set_anti_alias(true);
-            rect_paint.set_color(unpressed_color);
-            canvas.draw_rrect(rrect, &rect_paint);
+        rect_paint.set_anti_alias(true);
+        rect_paint.set_color(unpressed_color);
+        canvas.draw_rrect(rrect, &rect_paint);
 
+        let pressed_alpha = if let Some(transition) = &self.pressable.transition {
             let pc = final_pressed_color;
-            let alpha = ((transition.value() * pc.a() as f32).round() as u8).min(pc.a());
-            let color = Color::from_argb(alpha, pc.r(), pc.g(), pc.b());
-            rect_paint.set_color(color);
-            canvas.draw_rrect(rrect, &rect_paint);
+            ((transition.value() * pc.a() as f32).round() as u8).min(pc.a())
+        } else if self.pressable.pressed {
+            final_pressed_color.a()
         } else {
-            rect_paint.set_color(if self.pressable.pressed {
-                final_pressed_color
-            } else {
-                unpressed_color
-            });
+            0
+        };
+        if pressed_alpha > 0 {
+            let pc = final_pressed_color;
+            rect_paint.set_color(Color::from_argb(pressed_alpha, pc.r(), pc.g(), pc.b()));
             canvas.draw_rrect(rrect, &rect_paint);
         }
 

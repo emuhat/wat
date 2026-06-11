@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use crate::base::PropType;
 use crate::gizmos::button::ButtonGizmo;
+use crate::gizmos::custom_draw::CustomDrawGizmo;
 use crate::gizmos::checkbox::CheckboxGizmo;
 use crate::gizmos::dummy::DummyGizmo;
 use crate::gizmos::frame::FrameGizmo;
@@ -29,6 +30,7 @@ fn starts_with_underscore(s: &str) -> bool {
 
 pub enum Gizmo {
     Button(Rc<RefCell<ButtonGizmo>>),
+    CustomDraw(Rc<RefCell<CustomDrawGizmo>>),
     Checkbox(Rc<RefCell<CheckboxGizmo>>),
     Dummy(Rc<RefCell<DummyGizmo>>),
     Frame(Rc<RefCell<FrameGizmo>>),
@@ -62,6 +64,7 @@ impl Gizmo {
         match self {
             Gizmo::Button(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Checkbox(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
+            Gizmo::CustomDraw(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Dummy(_rc) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
             Gizmo::Graph(rc) => rc.borrow().render(nodevec, myid, canvas, resources),
@@ -98,6 +101,7 @@ impl Gizmo {
             Gizmo::Slider(rc) => rc.borrow_mut().update(),
             Gizmo::Label(_) | Gizmo::Dummy(_) | Gizmo::LinearGradient(_) => {}
             Gizmo::Graph(_) | Gizmo::SimpleText(_) | Gizmo::TabBar(_) | Gizmo::Icon(_) => {}
+            Gizmo::CustomDraw(_) => {}
             // No per-frame work: state changes only on tap.
             Gizmo::Checkbox(_) => {}
         }
@@ -213,6 +217,7 @@ impl Gizmo {
         match self {
             Gizmo::Button(_) => "button_gizmo",
             Gizmo::Checkbox(_) => "checkbox_gizmo",
+            Gizmo::CustomDraw(_) => "custom_draw_gizmo",
             Gizmo::Dummy(_) => "_dummy",
             Gizmo::Frame(_) => "frame_gizmo",
             Gizmo::Row(_) => "row_gizmo",
@@ -243,6 +248,7 @@ impl Gizmo {
         match self {
             Gizmo::Button(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Checkbox(rc) => rc.borrow_mut().apply_props(props, resources),
+            Gizmo::CustomDraw(rc) => rc.borrow_mut().apply_props(props, resources),
             Gizmo::Dummy(_) => {}
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => {
                 rc.borrow_mut().apply_props(props, resources)
@@ -272,6 +278,7 @@ impl Gizmo {
             Gizmo::Dummy(Rc::new(RefCell::new(DummyGizmo {})))
         } else {
             match obj_type {
+                "custom_draw_gizmo" => Gizmo::CustomDraw(CustomDrawGizmo::from_parsed(&props_map, &resources)),
                 "frame_gizmo" => Gizmo::Frame(FrameGizmo::from_parsed(&props_map, &resources)),
                 "row_gizmo" => Gizmo::Row(FrameGizmo::from_parsed(&props_map, &resources)),
                 "column_gizmo" => Gizmo::Column(FrameGizmo::from_parsed(&props_map, &resources)),
@@ -298,6 +305,14 @@ impl Gizmo {
         };
 
         gizmo_node
+    }
+
+    pub fn as_custom_draw(&self) -> std::result::Result<Rc<RefCell<CustomDrawGizmo>>, anyhow::Error> {
+        if let Gizmo::CustomDraw(rc) = self {
+            Ok(rc.clone())
+        } else {
+            Err(anyhow!("Not a Gizmo::CustomDraw!"))
+        }
     }
 
     pub fn as_list(&self) -> std::result::Result<Rc<RefCell<ListGizmo>>, anyhow::Error> {

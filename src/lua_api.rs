@@ -528,6 +528,7 @@ const BUILDERS: &[(&str, &str)] = &[
     ("text", "simple_text_gizmo"),
     ("simple_text", "simple_text_gizmo"),
     ("tab_bar", "tab_bar_gizmo"),
+    ("custom", "custom_draw_gizmo"),
     ("wat", "wat"),
 ];
 
