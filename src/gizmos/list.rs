@@ -920,10 +920,10 @@ impl ListGizmo {
         if !self.long_press_fired {
             if let (Some(idx), Some(start)) = (self.pressed_item, self.press_start) {
                 if start.elapsed().as_secs_f32() >= 0.5 {
-                    self.long_press_fired = true;
-                    self.scroll.cancel_selection();
                     let lph = self.stack.last().and_then(|e| e.dsh.long_press_handler.clone());
                     if let Some(lph) = lph {
+                        self.long_press_fired = true;
+                        self.scroll.cancel_selection();
                         lph.borrow_mut()(idx);
                     }
                 }
@@ -1091,6 +1091,17 @@ impl ListGizmo {
             x: in_pt.x,
             y: in_pt.y - header_height,
         };
+
+        // If the finger drifts off the originally pressed item, cancel the
+        // long press timer so it can't fire while the touch is elsewhere.
+        if !self.long_press_fired && self.press_start.is_some() {
+            let item_now = self.stack.last().and_then(|e| {
+                Self::item_at_y(e.dsh.data_source.as_ref(), pt.y - e.scroll_offset)
+            });
+            if item_now != self.pressed_item {
+                self.press_start = None;
+            }
+        }
 
         let (view_height, content_height) = self.view_and_content_height(nodevec, myid);
         let last = self.stack.last_mut().unwrap();
