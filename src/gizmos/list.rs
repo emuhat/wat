@@ -783,10 +783,19 @@ impl ListGizmo {
         if parse_helpers::get_bool_prop(props, "header").unwrap_or(false) {
             list_gizmo.borrow_mut().header = Some(HeaderInfo { height: 75.0 });
 
-            let list_rect = parse_helpers::get_rect_prop(props);
+            let list_rect = parse_helpers::get_rect_prop(props).unwrap();
 
-            let bb_rect = Rect::from_xywh(12.0, 12.0, 72.0, 72.0);
-            let hb_rect = Rect::from_xywh(list_rect.unwrap().width() - 64.0, 12.0, 72.0, 72.0);
+            // The header buttons are drawn and hit-tested in the same
+            // parent-local space as the list's own rect (each ancestor frame
+            // translates the canvas by its origin before the list draws), so
+            // they must be offset by the list's origin. Without this, a list
+            // nested below the top of its parent (e.g. inside an overlay card)
+            // draws its back/home buttons up at the parent's origin instead of
+            // in its own header strip. The +2 vertically centers the 72px
+            // button in the 75px header; -74 leaves a 2px right margin.
+            let bb_rect = Rect::from_xywh(list_rect.x() + 2.0, list_rect.y() + 2.0, 72.0, 72.0);
+            let hb_rect =
+                Rect::from_xywh(list_rect.right() - 74.0, list_rect.y() + 2.0, 72.0, 72.0);
 
             let bb = Self::make_header_button("resources/svg/back_chevron.svg", &resources, bb_rect);
             let hb = Self::make_header_button("resources/svg/house.svg", &resources, hb_rect);
@@ -1024,13 +1033,20 @@ impl ListGizmo {
             y: in_pt.y - header_height,
         };
 
+        // `in_pt` arrives list-local (ancestor frames subtract their origin as
+        // they recurse), but the header buttons store parent-local rects so
+        // they line up with what `render_header` draws. Convert back to
+        // parent-local for the button hit-test.
+        let full_rect = nodevec[myid].rect;
+        let header_pt = skia_safe::Point::new(in_pt.x + full_rect.x(), in_pt.y + full_rect.y());
+
         if self.stack.len() > 1
             && matches!(self.level_transition, LevelTransitionState::NotTransitioning)
         {
-            if let Some(id) = Self::try_grab_header_button(&mut self.back_button, in_pt, myid) {
+            if let Some(id) = Self::try_grab_header_button(&mut self.back_button, header_pt, myid) {
                 return Some(id);
             }
-            if let Some(id) = Self::try_grab_header_button(&mut self.home_button, in_pt, myid) {
+            if let Some(id) = Self::try_grab_header_button(&mut self.home_button, header_pt, myid) {
                 return Some(id);
             }
         }
@@ -1079,8 +1095,12 @@ impl ListGizmo {
     }
 
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, in_pt: skia_safe::Point) {
-        if Self::move_grabbed_header_button(&mut self.back_button, in_pt) { return; }
-        if Self::move_grabbed_header_button(&mut self.home_button, in_pt) { return; }
+        // Header buttons store parent-local rects; `in_pt` is list-local — see
+        // the matching conversion in `find_grab`.
+        let full_rect = nodevec[myid].rect;
+        let header_pt = skia_safe::Point::new(in_pt.x + full_rect.x(), in_pt.y + full_rect.y());
+        if Self::move_grabbed_header_button(&mut self.back_button, header_pt) { return; }
+        if Self::move_grabbed_header_button(&mut self.home_button, header_pt) { return; }
 
         if self.stack.is_empty() {
             return;
