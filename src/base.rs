@@ -98,6 +98,7 @@ impl ColorsConfigItem {
 }
 
 pub struct PackConfigItem {
+    #[allow(dead_code)]
     id: Option<String>,
     props: HashMap<String, PropType>,
 }

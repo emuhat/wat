@@ -55,7 +55,7 @@ impl LoadedSvg {
             None,
         );
 
-        let image = Image::from_raster_data(
+        let image = skia_safe::images::raster_from_data(
             &image_info,
             Data::new_copy(pixmap.data()),
             (target_width * 4) as usize,

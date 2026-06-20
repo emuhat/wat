@@ -57,8 +57,11 @@ impl FpsCounter {
 }
 
 pub struct WatContainer {
+    #[allow(dead_code)]
     width: f32,
+    #[allow(dead_code)]
     height: f32,
+    #[allow(dead_code)]
     fps: FpsCounter,
     pub bundle: Rc<WatBundle>,
     grabbed_id: Option<usize>,

@@ -579,7 +579,7 @@ impl ListGizmo {
                     let value = transition.value();
                     let alpha = transition.alpha();
 
-                    if let Some(header) = &self.header {
+                    if self.header.is_some() {
                         canvas.save_layer_alpha(None, alpha as u32);
                         self.render_header(self.stack.len() - 1, &header_rect, &canvas, &resources);
                         canvas.restore();

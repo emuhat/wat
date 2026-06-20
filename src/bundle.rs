@@ -26,7 +26,7 @@ impl WatBundle {
         &self.nodevec[i]
     }
 
-    pub fn at_index(&self, index: usize) -> GizmoWithId {
+    pub fn at_index(&self, index: usize) -> GizmoWithId<'_> {
         GizmoWithId {
             gizmo: &self.nodevec[index].gizmo_node,
             index: index,
@@ -49,7 +49,7 @@ impl WatBundle {
         &self,
         parent_index: usize,
         child_name: &str,
-    ) -> std::result::Result<GizmoWithId, anyhow::Error> {
+    ) -> std::result::Result<GizmoWithId<'_>, anyhow::Error> {
         let nodevec = &self.nodevec;
         if let Ok(index) = nodevec[parent_index].find_child_by_id(nodevec, child_name) {
             return Ok(GizmoWithId {
