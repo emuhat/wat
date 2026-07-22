@@ -73,6 +73,12 @@ pub struct WatNode {
     /// If true, this node and its subtree are skipped by flex layout, render,
     /// hit-testing, and update ticks. Set from Lua via `hidden = true`.
     pub hidden: Cell<bool>,
+    /// If true, this node and its subtree are skipped by hit-testing only —
+    /// it still lays out, renders, and updates normally, but never claims a
+    /// grab, so touches pass straight through to whatever is beneath it. Set
+    /// from Lua via `passive = true`. Used for information-only overlays (a
+    /// volume HUD, a seek readout) that draw on top but must not block input.
+    pub passive: bool,
     /// Expands the hit-test rect by this many pixels on all sides without
     /// changing the visual rect. Useful for small buttons that need a larger
     /// touch target. Defaults to 0.
@@ -133,6 +139,7 @@ impl WatNode {
             closes: parse_helpers::get_bool_prop(props, "closes").unwrap_or(false),
             absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
             hidden: Cell::new(parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false)),
+            passive: parse_helpers::get_bool_prop(props, "passive").unwrap_or(false),
             hit_margin: parse_helpers::get_f32_prop(props, "hit_margin").unwrap_or(0.0),
         }
     }

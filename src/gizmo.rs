@@ -163,7 +163,7 @@ impl Gizmo {
         myid: usize,
         pt: skia_safe::Point,
     ) -> Option<usize> {
-        if nodevec[myid].hidden.get() {
+        if nodevec[myid].hidden.get() || nodevec[myid].passive {
             return None;
         }
         // First, let the gizmo itself try to find a grab target (which may
