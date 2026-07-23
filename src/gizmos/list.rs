@@ -155,6 +155,13 @@ pub struct ListGizmo {
     background_color: WatColor,
     corner_radius: f32,
     header_gradient_end: Option<WatColor>,
+    // Styling for non-selectable "section header" rows drawn inside the list
+    // body (as opposed to the top header strip above). Independently
+    // configurable via the `item_header_*` props; each falls back to the
+    // matching top-header color when unset.
+    item_header_bg_color: WatColor,
+    item_header_text_color: WatColor,
+    item_header_gradient_end: Option<WatColor>,
     stroke_color: Option<WatColor>,
     stroke_width: f32,
     /// Row tint drawn behind the selected item during the
@@ -720,6 +727,9 @@ impl ListGizmo {
             background_color: WatColor::from(Color::WHITE),
             corner_radius: 10.0,
             header_gradient_end: None,
+            item_header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
+            item_header_text_color: WatColor::from(Color::BLACK),
+            item_header_gradient_end: None,
             stroke_color: None,
             stroke_width: 1.0,
             selected_color: WatColor::from(Color::BLUE),
@@ -765,10 +775,53 @@ impl ListGizmo {
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(10.0);
         self.header_gradient_end =
             parse_helpers::get_color_prop(props, "header_gradient_end", resources);
+        // Section-header rows: default each to the matching top-header color so
+        // they look identical until explicitly overridden.
+        self.item_header_bg_color =
+            parse_helpers::get_color_prop(props, "item_header_bg_color", resources)
+                .unwrap_or(self.header_bg_color);
+        self.item_header_text_color =
+            parse_helpers::get_color_prop(props, "item_header_text_color", resources)
+                .unwrap_or(self.header_text_color);
+        self.item_header_gradient_end =
+            parse_helpers::get_color_prop(props, "item_header_gradient_end", resources)
+                .or(self.header_gradient_end);
         self.stroke_color = parse_helpers::get_color_prop(props, "stroke_color", resources);
         self.stroke_width = parse_helpers::get_f32_prop(props, "stroke_width").unwrap_or(1.0);
         self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::BLUE));
+    }
+
+    /// Header strip background color (gradient start). Exposed so a data
+    /// source can style non-selectable "section header" rows to match the
+    /// list's own header strip.
+    pub fn header_bg_color(&self) -> WatColor {
+        self.header_bg_color
+    }
+
+    /// Optional header background gradient end color (`None` = flat fill).
+    pub fn header_gradient_end(&self) -> Option<WatColor> {
+        self.header_gradient_end
+    }
+
+    /// Header strip text color.
+    pub fn header_text_color(&self) -> WatColor {
+        self.header_text_color
+    }
+
+    /// In-body section-header row background color (gradient start).
+    pub fn item_header_bg_color(&self) -> WatColor {
+        self.item_header_bg_color
+    }
+
+    /// Optional in-body section-header background gradient end (`None` = flat).
+    pub fn item_header_gradient_end(&self) -> Option<WatColor> {
+        self.item_header_gradient_end
+    }
+
+    /// In-body section-header row text color.
+    pub fn item_header_text_color(&self) -> WatColor {
+        self.item_header_text_color
     }
 
     pub fn from_parsed(
