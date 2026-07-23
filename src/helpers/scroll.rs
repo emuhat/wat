@@ -198,11 +198,33 @@ impl ScrollController {
         }
     }
 
+    /// Halt any in-flight motion (kinetic fling or grab) and return to idle,
+    /// leaving the scroll offset where it is. Used when another input channel
+    /// takes over positioning — e.g. a fast-scroll rail, which writes the
+    /// offset directly and must not have a fling fighting it every frame.
+    pub fn stop_motion(&mut self) {
+        self.state = State::Idle;
+        self.grab_data = None;
+    }
+
     /// Cancel the current press without firing any selection callback. Used
     /// when a long-press has been detected and the normal tap should be suppressed.
     pub fn cancel_selection(&mut self) {
-        self.state = State::Idle;
-        self.grab_data = None;
+        self.stop_motion();
+    }
+
+    /// Begin a grab-scroll anchored at `pt` / `initial_scroll_offset`, without
+    /// going through press-to-select. Lets a caller hand an in-flight touch over
+    /// to content dragging mid-gesture (the rail → body handoff) with no jump:
+    /// subsequent `drag` calls move relative to this anchor.
+    pub fn begin_grab_scroll(&mut self, pt: Point, initial_scroll_offset: f32) {
+        self.grab_data = Some(GrabData {
+            grab_pt: pt,
+            velocity_tracker: VelocityTracker::new(),
+            initial_scroll_offset,
+            smoother: Smoother::new(DRAG_SMOOTHING, initial_scroll_offset),
+        });
+        self.state = State::GrabScrolling;
     }
 
     /// Pointer released. Returns `Some(index)` if the caller should fire its

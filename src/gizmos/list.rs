@@ -38,9 +38,18 @@ pub const RAIL_WIDTH: f32 = 26.0;
 /// one-section list like a book's "Chapters" divider shouldn't sprout one).
 const RAIL_MIN_SECTIONS: usize = 3;
 
+/// How far left of the rail the finger must travel before a rail scrub hands
+/// off to ordinary content dragging. Wide enough that scrubbing near the rail's
+/// inner edge doesn't accidentally drop out of section-jumping.
+const RAIL_HANDOFF_SLOP: f32 = 12.0;
+
 /// Cap on the rail's letter size, so a short list with few sections doesn't
 /// render absurdly large letters in its tall slots.
 const RAIL_LABEL_MAX_PX: f32 = 15.0;
+
+/// Alpha of the rail's idle letters when no `rail_text_color` is configured —
+/// muted, because the rail is an affordance rather than content.
+const RAIL_LETTER_ALPHA: u8 = 150;
 
 // Diagnostic [list] render timing, gated behind `render_debug_enabled()`
 // (WAT_SCROLL_DEBUG / neptune --stats). Rate-limited to ~2/sec so the log stays
@@ -186,6 +195,13 @@ pub struct ListGizmo {
     item_header_bg_color: WatColor,
     item_header_text_color: WatColor,
     item_header_gradient_end: Option<WatColor>,
+    /// Fill behind the fast-scroll rail column. `None` = no fill, so the rail
+    /// sits directly on the list background.
+    rail_bg_color: Option<WatColor>,
+    /// Idle rail letters. Defaults to a muted `item_header_text_color`.
+    rail_text_color: WatColor,
+    /// The rail letter currently under the finger. Defaults to `selected_color`.
+    rail_active_text_color: WatColor,
     stroke_color: Option<WatColor>,
     stroke_width: f32,
     /// Row tint drawn behind the selected item during the
@@ -198,6 +214,11 @@ pub struct ListGizmo {
     /// separate input channel from the normal press/scroll FSM: it positions
     /// the list absolutely and never selects an item.
     rail_grab: bool,
+    /// True for the whole lifetime of a touch that *began* on the rail, even
+    /// after it hands off to content dragging. Gates the reverse handoff, so
+    /// only a gesture that started on the rail may slide back onto it — a plain
+    /// row drag that wanders to the right edge must not become a scrub.
+    rail_gesture: bool,
     /// Label of the section the rail is currently parked on. Read by the host
     /// (via `active_section_label`) to drive the drag callout.
     rail_label: Option<String>,
@@ -282,25 +303,61 @@ impl ListGizmo {
 
     /// Section markers for the level currently on top of the stack.
     fn cur_sections(&self) -> Vec<(usize, String)> {
-        match self.stack.last() {
-            Some(e) => e.dsh.data_source.sections(),
+        match self.governing_level() {
+            Some(i) => self.stack[i].dsh.data_source.sections(),
             None => Vec::new(),
         }
     }
 
-    /// Whether the current level shows a fast-scroll rail.
-    fn has_rail(&self) -> bool {
-        self.cur_sections().len() >= RAIL_MIN_SECTIONS
+    /// Stack index of the level whose geometry governs right now — i.e. the one
+    /// we're settling into. During a pop that's the *incoming* (previous) level,
+    /// not the outgoing top of stack, matching how the scroll shadows pick
+    /// theirs. Reading `stack.last()` here instead would size the rail from the
+    /// level that's leaving, so the rail would pop in and every row would
+    /// re-wrap the instant the transition landed.
+    fn governing_level(&self) -> Option<usize> {
+        if self.stack.is_empty() {
+            return None;
+        }
+        match &self.level_transition {
+            LevelTransitionState::TransitioningOut(_) if self.stack.len() >= 2 => {
+                Some(self.stack.len() - 2)
+            }
+            _ => Some(self.stack.len() - 1),
+        }
     }
 
-    /// Horizontal space reserved on the right for the rail (0 when absent).
-    /// The list body is narrowed by this so rows and the rail never overlap.
-    fn rail_width(&self) -> f32 {
-        if self.has_rail() {
+    /// The two levels involved in a running transition, as
+    /// `(outgoing, incoming, t)` where `t` runs 0→1 toward the incoming level.
+    /// `None` at rest. Lets the rail cross-fade the same way the header strip
+    /// does, instead of the outgoing level's rail vanishing the instant the
+    /// governing level flips.
+    fn transition_levels(&self) -> Option<(usize, usize, f32)> {
+        if self.stack.len() < 2 {
+            return None;
+        }
+        let top = self.stack.len() - 1;
+        match &self.level_transition {
+            LevelTransitionState::NotTransitioning => None,
+            LevelTransitionState::TransitioningIn(t) => Some((top - 1, top, t.value())),
+            // A pop runs its transition value 1→0 as the previous level slides
+            // back in, so flip it to get progress toward the incoming level.
+            LevelTransitionState::TransitioningOut(t) => Some((top, top - 1, 1.0 - t.value())),
+        }
+    }
+
+    /// Rows rect for one specific stack level, inset by *that level's* own rail.
+    /// Mid-transition the two levels can disagree about having a rail, and each
+    /// must draw at its own width — sharing one rect makes whichever level is
+    /// wrong re-wrap every row for the length of the slide.
+    fn rows_rect_for_level(&self, body: &skia_safe::Rect, idx: usize) -> skia_safe::Rect {
+        let secs = self.stack[idx].dsh.data_source.sections();
+        let rail_w = if secs.len() >= RAIL_MIN_SECTIONS {
             RAIL_WIDTH
         } else {
             0.0
-        }
+        };
+        Rect::from_xywh(body.x(), body.y(), body.width() - rail_w, body.height())
     }
 
     /// Content-space y of the top of item `index` (y=0 is the top of item 0).
@@ -354,8 +411,9 @@ impl ListGizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
         sections: &[(usize, String)],
+        alpha_scale: f32,
     ) {
-        if sections.len() < RAIL_MIN_SECTIONS {
+        if sections.len() < RAIL_MIN_SECTIONS || alpha_scale <= 0.0 {
             return;
         }
         let base_font = match self.primary_font_index {
@@ -370,26 +428,45 @@ impl ListGizmo {
         let slot = body_h / n as f32;
         let cx = full_rect.right() - RAIL_WIDTH * 0.5;
 
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+
+        // Optional rail background, drawn behind the letters over the full
+        // column so it reads as a distinct strip rather than floating glyphs.
+        if let Some(bg) = &self.rail_bg_color {
+            let c = bg.resolve(resources);
+            paint.set_color(Color::from_argb(
+                (c.a() as f32 * alpha_scale) as u8,
+                c.r(),
+                c.g(),
+                c.b(),
+            ));
+            canvas.draw_rect(
+                Rect::from_xywh(full_rect.right() - RAIL_WIDTH, body_top, RAIL_WIDTH, body_h),
+                &paint,
+            );
+        }
+
         let size = (slot * 0.72).clamp(7.0, RAIL_LABEL_MAX_PX);
         let font = skia_safe::Font::from_typeface(base_font.typeface(), size);
         let metrics = font.metrics().1;
         let line_h = metrics.descent - metrics.ascent + metrics.leading;
 
-        let base = self.item_header_text_color.resolve(resources);
-        let active_color = self.selected_color.resolve(resources);
-
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
+        let idle_color = self.rail_text_color.resolve(resources);
+        let active_color = self.rail_active_text_color.resolve(resources);
 
         for (i, (_, label)) in sections.iter().enumerate() {
             let active =
                 self.rail_grab && self.rail_label.as_deref() == Some(label.as_str());
-            paint.set_color(if active {
-                active_color
-            } else {
-                // Muted: the rail is an affordance, not content.
-                Color::from_argb(150, base.r(), base.g(), base.b())
-            });
+            // Whatever alpha the configured color carries is respected; only the
+            // level-transition fade scales it.
+            let c = if active { active_color } else { idle_color };
+            paint.set_color(Color::from_argb(
+                (c.a() as f32 * alpha_scale) as u8,
+                c.r(),
+                c.g(),
+                c.b(),
+            ));
             let (w, _) = font.measure_str(label, Some(&paint));
             let y = body_top + slot * i as f32 + (slot - line_h) * 0.5 - metrics.ascent;
             canvas.draw_str(label, Point::new(cx - w * 0.5, y), &font, &paint);
@@ -660,39 +737,143 @@ impl ListGizmo {
         }
     }
 
-    fn render_with_data(
+    /// Split the list rect into `(body, rows)`. `body` is everything under the
+    /// header strip and fills edge-to-edge (so the rail sits on the background);
+    /// `rows` is `body` inset by the rail, and is what rows actually draw and
+    /// lay out into. `sections` is passed in because scanning for it walks every
+    /// item — `render` does it once per frame and shares the result.
+    fn layout_rects(
         &self,
         full_rect: &skia_safe::Rect,
-        canvas: &skia_safe::canvas::Canvas,
-        resources: &Resources,
-    ) {
+        sections: &[(usize, String)],
+    ) -> (skia_safe::Rect, skia_safe::Rect) {
         let header_height = self.effective_header_height();
-        let current_has_header = header_height > 0.0;
-
-        // Scanned once per frame and reused for both the body inset and the
-        // rail draw — `cur_sections` walks every item, so don't call it twice.
-        let sections = self.cur_sections();
         let rail_w = if sections.len() >= RAIL_MIN_SECTIONS {
             RAIL_WIDTH
         } else {
             0.0
         };
-
-        // Body area. When a fast-scroll rail is present the rows are inset by
-        // its width (the rail shares the right edge with the disclosure zone),
-        // but the background still fills edge-to-edge so the rail sits on it.
-        let body_rect = Rect::from_xywh(
+        let body = Rect::from_xywh(
             full_rect.x(),
             full_rect.y() + header_height,
             full_rect.width(),
             full_rect.height() - header_height,
         );
-        let list_rect = Rect::from_xywh(
-            body_rect.x(),
-            body_rect.y(),
-            body_rect.width() - rail_w,
-            body_rect.height(),
+        let rows = Rect::from_xywh(body.x(), body.y(), body.width() - rail_w, body.height());
+        (body, rows)
+    }
+
+    /// Which section header should be pinned to the top of the body, if any:
+    /// `(item_index, y_offset_from_body_top, height)`.
+    ///
+    /// The offset is normally 0 (flush to the top) but goes negative as the next
+    /// section's header arrives and pushes the current one out of view, which is
+    /// what makes the swap read as a shove rather than a pop.
+    fn sticky_header_at(
+        &self,
+        level: usize,
+        sections: &[(usize, String)],
+    ) -> Option<(usize, f32, f32)> {
+        if sections.is_empty() || level >= self.stack.len() {
+            return None;
+        }
+        // `sections` must be the set belonging to `level` — indices from one
+        // level applied to another's data source would pin the wrong row.
+        let entry = &self.stack[level];
+        let ds = entry.dsh.data_source.as_ref();
+        let scroll_top = -entry.scroll_offset;
+
+        // One pass, stopping as soon as we're past the viewport top: find the
+        // last section header at or above `scroll_top` (the current section),
+        // and the y of the next one (the incoming section, if any).
+        let mut cur: Option<usize> = None;
+        let mut next_y: Option<f32> = None;
+        let mut si = 0usize;
+        let mut acc = 0.0f32;
+        for i in 0..ds.len() {
+            if si < sections.len() && sections[si].0 == i {
+                if acc <= scroll_top {
+                    cur = Some(i);
+                    si += 1;
+                } else {
+                    next_y = Some(acc);
+                    break;
+                }
+            }
+            acc += ds.item_height(i);
+        }
+
+        let item_index = cur?;
+        let h = ds.item_height(item_index);
+        let mut y = 0.0;
+        if let Some(ny) = next_y {
+            let next_screen_y = ny - scroll_top;
+            if next_screen_y < h {
+                y = next_screen_y - h;
+            }
+        }
+        Some((item_index, y, h))
+    }
+
+    /// Draw one level's pinned section header at `alpha`, returning the height
+    /// it visibly occupies (0 if there is none) so the caller can push the
+    /// scroll shadow below it.
+    ///
+    /// Reuses the data source's own `render_item`, so the anchored header is
+    /// pixel-identical to the inline one it stands in for.
+    fn render_sticky_header_at(
+        &self,
+        level: usize,
+        sections: &[(usize, String)],
+        rows_rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+        alpha: f32,
+    ) -> f32 {
+        let Some((item_index, y_off, h)) = self.sticky_header_at(level, sections) else {
+            return 0.0;
+        };
+        let a = (alpha.clamp(0.0, 1.0) * 255.0) as u32;
+        if a == 0 {
+            return 0.0;
+        }
+        let rect = Rect::from_xywh(
+            rows_rect.left(),
+            rows_rect.top() + y_off,
+            rows_rect.width(),
+            h,
         );
+        canvas.save();
+        canvas.clip_rect(rows_rect, ClipOp::Intersect, true);
+        // Only pay for a layer when actually fading (mid-transition); at rest
+        // this draws straight to the canvas.
+        let layered = a < 255;
+        if layered {
+            // Bounded to the header row so the layer stays cheap on the Pi.
+            canvas.save_layer_alpha(rect, a);
+        }
+        self.stack[level]
+            .dsh
+            .data_source
+            .render_item(canvas, resources, item_index, &rect, 0, 0);
+        if layered {
+            canvas.restore();
+        }
+        canvas.restore();
+        (y_off + h).max(0.0)
+    }
+
+    fn render_with_data(
+        &self,
+        full_rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+        sections: &[(usize, String)],
+    ) {
+        let header_height = self.effective_header_height();
+        let current_has_header = header_height > 0.0;
+
+        let (body_rect, list_rect) = self.layout_rects(full_rect, sections);
 
         // Fill the list's content area with the configured background
         // color (defaults to white — see `apply_props`).
@@ -774,23 +955,35 @@ impl ListGizmo {
 
                     let hshift = full_rect.width() * value;
 
+                    // Each level at its own width, so neither re-wraps mid-slide
+                    // and the incoming one is already correct when it lands.
+                    let prev_rect = self.rows_rect_for_level(&body_rect, self.stack.len() - 2);
+                    let next_rect = self.rows_rect_for_level(&body_rect, self.stack.len() - 1);
+
                     canvas.save();
                     canvas.translate((-hshift, 0.0));
-                    self.render_list(self.stack.len() - 2, &canvas, &resources, &list_rect);
+                    self.render_list(self.stack.len() - 2, &canvas, &resources, &prev_rect);
                     canvas.restore();
 
                     canvas.save();
                     canvas.translate((full_rect.width() - hshift, 0.0));
-                    self.render_list(self.stack.len() - 1, &canvas, &resources, &list_rect);
+                    self.render_list(self.stack.len() - 1, &canvas, &resources, &next_rect);
                     canvas.restore();
                 }
             }
         };
 
-        // Rail last so it sits above the rows. Only at rest — mid-transition
-        // the two levels have different sections and a rail would be ambiguous.
-        if matches!(self.level_transition, LevelTransitionState::NotTransitioning) {
-            self.render_rail(full_rect, canvas, resources, &sections);
+        // Rail last so it sits above the rows. Mid-transition both levels' rails
+        // are drawn and cross-faded, so the outgoing one dissolves with its list
+        // instead of being cut off the moment the governing level flips.
+        match self.transition_levels() {
+            None => self.render_rail(full_rect, canvas, resources, &sections, 1.0),
+            Some((out_idx, in_idx, t)) => {
+                let out_secs = self.stack[out_idx].dsh.data_source.sections();
+                let in_secs = self.stack[in_idx].dsh.data_source.sections();
+                self.render_rail(full_rect, canvas, resources, &out_secs, 1.0 - t);
+                self.render_rail(full_rect, canvas, resources, &in_secs, t);
+            }
         }
     }
 
@@ -811,6 +1004,10 @@ impl ListGizmo {
             true,
         );
 
+        // Scanned once per frame and threaded through everything that needs it
+        // — `cur_sections` walks every item, so it must not be called per-use.
+        let sections = self.cur_sections();
+
         // no data -- just fill with the configured background and be done
         if self.stack.len() == 0 {
             let mut fill_paint = Paint::default();
@@ -819,7 +1016,7 @@ impl ListGizmo {
         }
         // Actual data here -- let that other function do its thing
         else {
-            self.render_with_data(full_rect, &canvas, &resources);
+            self.render_with_data(full_rect, &canvas, &resources, &sections);
         }
 
         canvas.restore();
@@ -874,15 +1071,72 @@ impl ListGizmo {
             let scroll_top = (-scroll_offset).max(0.0);
             let scroll_bottom =
                 (content_height + scroll_offset - scroll_view_height).max(0.0);
+
+            // Anchored section header(s). Mid-transition both levels' headers
+            // are drawn and cross-faded — each from its own sections, own data
+            // source and own rows rect, since rail presence (and so width) can
+            // differ. Skipping this during transitions is what made it pop in.
+            //
+            // `sticky_visible` is the pinned header's bottom edge, which the
+            // shadow sits below. It shrinks to 0 as the next section shoves the
+            // header out, and is interpolated across a transition, so the shadow
+            // slides to its new home instead of jumping.
+            let (body_rect, rows_rect) = self.layout_rects(full_rect, &sections);
+            let sticky_visible = match self.transition_levels() {
+                None => self.render_sticky_header_at(
+                    self.stack.len() - 1,
+                    &sections,
+                    &rows_rect,
+                    canvas,
+                    resources,
+                    1.0,
+                ),
+                Some((out_idx, in_idx, t)) => {
+                    let out_secs = self.stack[out_idx].dsh.data_source.sections();
+                    let in_secs = self.stack[in_idx].dsh.data_source.sections();
+                    let out_rect = self.rows_rect_for_level(&body_rect, out_idx);
+                    let in_rect = self.rows_rect_for_level(&body_rect, in_idx);
+                    let out_h = self.render_sticky_header_at(
+                        out_idx,
+                        &out_secs,
+                        &out_rect,
+                        canvas,
+                        resources,
+                        1.0 - t,
+                    );
+                    let in_h = self.render_sticky_header_at(
+                        in_idx, &in_secs, &in_rect, canvas, resources, t,
+                    );
+                    out_h * (1.0 - t) + in_h * t
+                }
+            };
+
+            // Shadows go *below* the anchored header (which is opaque and would
+            // otherwise hide the top one entirely), and are trimmed to the rows
+            // column so they don't run under the rail. The inner rrect clip in
+            // `render_scroll_shadows` still uses the true list shape, so the
+            // rounded corners stay correct.
+            canvas.save();
+            canvas.clip_rect(
+                Rect::from_xywh(
+                    full_rect.x(),
+                    full_rect.y(),
+                    rows_rect.width(),
+                    full_rect.height(),
+                ),
+                ClipOp::Intersect,
+                true,
+            );
             scroll::render_scroll_shadows(
                 canvas,
                 full_rect,
                 self.corner_radius,
-                header_height,
+                header_height + sticky_visible,
                 scroll_top,
                 scroll_bottom,
                 alpha_scale,
             );
+            canvas.restore();
         }
 
         if let Some(stroke_color) = &self.stroke_color {
@@ -912,6 +1166,9 @@ impl ListGizmo {
             item_header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
             item_header_text_color: WatColor::from(Color::BLACK),
             item_header_gradient_end: None,
+            rail_bg_color: None,
+            rail_text_color: WatColor::from(Color::BLACK),
+            rail_active_text_color: WatColor::from(Color::BLUE),
             stroke_color: None,
             stroke_width: 1.0,
             selected_color: WatColor::from(Color::BLUE),
@@ -919,6 +1176,7 @@ impl ListGizmo {
             stack: Vec::with_capacity(5),
             header: None,
             rail_grab: false,
+            rail_gesture: false,
             rail_label: None,
             back_button: None,
             home_button: None,
@@ -974,6 +1232,27 @@ impl ListGizmo {
         self.stroke_width = parse_helpers::get_f32_prop(props, "stroke_width").unwrap_or(1.0);
         self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
             .unwrap_or_else(|| WatColor::from(Color::BLUE));
+
+        // Fast-scroll rail. Each default reproduces the pre-prop appearance
+        // exactly, so an unstyled list looks identical to before. A `None`
+        // background means no fill — the rail sits on the list background.
+        self.rail_bg_color = parse_helpers::get_color_prop(props, "rail_bg_color", resources);
+        self.rail_text_color = parse_helpers::get_color_prop(props, "rail_text_color", resources)
+            .unwrap_or_else(|| {
+                // The default bakes the muting into the color rather than
+                // applying it at draw time, so an explicitly-set rail_text_color
+                // is honoured verbatim — alpha included — not silently dimmed.
+                let base = self.item_header_text_color.resolve(resources);
+                WatColor::from(Color::from_argb(
+                    RAIL_LETTER_ALPHA,
+                    base.r(),
+                    base.g(),
+                    base.b(),
+                ))
+            });
+        self.rail_active_text_color =
+            parse_helpers::get_color_prop(props, "rail_active_text_color", resources)
+                .unwrap_or(self.selected_color);
     }
 
     /// Header strip background color (gradient start). Exposed so a data
@@ -1101,6 +1380,7 @@ impl ListGizmo {
     pub fn set_data_source(&mut self, dsh: DataSourceAndHandler) {
         self.scroll.reset();
         self.rail_grab = false;
+        self.rail_gesture = false;
         self.rail_label = None;
         self.stack = vec![StackEntry {
             scroll_offset: 0.0,
@@ -1191,10 +1471,14 @@ impl ListGizmo {
 
     pub fn ungrab_internal(&mut self) {
         // A rail grab never entered the selection FSM, so there's nothing to
-        // release — just drop the rail state (which hides the callout).
-        if self.rail_grab {
-            self.rail_grab = false;
-            self.rail_label = None;
+        // release — just drop the rail state (which hides the callout). A touch
+        // that handed off to content dragging ends on the normal path below, so
+        // clear the gesture flag either way.
+        let was_rail = self.rail_grab;
+        self.rail_grab = false;
+        self.rail_gesture = false;
+        self.rail_label = None;
+        if was_rail {
             return;
         }
 
@@ -1248,6 +1532,7 @@ impl ListGizmo {
         }
         self.scroll.reset();
         self.rail_grab = false;
+        self.rail_gesture = false;
         self.rail_label = None;
         self.level_transition =
             LevelTransitionState::TransitioningOut(Transition::new(false, LEVEL_TRANSITION_TIME));
@@ -1259,6 +1544,7 @@ impl ListGizmo {
         }
         self.scroll.reset();
         self.rail_grab = false;
+        self.rail_gesture = false;
         self.rail_label = None;
         // Collapse intermediate levels so the transition goes directly from the
         // current level to root, rather than stepping through each one.
@@ -1310,22 +1596,63 @@ impl ListGizmo {
             return None;
         }
 
+        // Only hit-test rail / anchored header at rest. Mid-transition the
+        // governing level isn't the top of stack, but `rail_scrub` positions
+        // `stack.last()` — so scrubbing then would move the wrong list.
+        let at_rest = matches!(
+            self.level_transition,
+            LevelTransitionState::NotTransitioning
+        );
+        let sections = if at_rest {
+            self.cur_sections()
+        } else {
+            Vec::new()
+        };
+
         // The fast-scroll rail owns the right edge and takes precedence over row
         // hits — it overlays the same x-range the disclosure zone would use.
         // A rail grab bypasses the selection FSM entirely (see `rail_scrub`).
-        let rail_width = self.rail_width();
+        let rail_width = if sections.len() >= RAIL_MIN_SECTIONS {
+            RAIL_WIDTH
+        } else {
+            0.0
+        };
         if rail_width > 0.0 && in_pt.x >= nodevec[myid].rect.width() - rail_width {
             self.rail_grab = true;
+            self.rail_gesture = true;
             // Belt-and-braces: `update` fires the long-press handler off these,
             // and a rail scrub easily outlasts the 0.5s threshold. Clearing them
             // here means a rail drag can never masquerade as a held row.
             self.pressed_item = None;
             self.press_start = None;
+            // Grabbing the rail mid-fling must kill the fling: the rail writes
+            // the offset directly, and a live kinetic scroll would keep adding
+            // velocity to it every frame and drag us off the chosen section.
+            self.scroll.stop_motion();
             self.rail_scrub(nodevec, myid, in_pt.y);
             return Some(myid);
         }
 
         let cur_scroll_offset = self.cur_scroll_offset();
+
+        // The anchored header is opaque and covers a row it doesn't belong to,
+        // so a tap on it must not reach that row. Treat the band as dead space:
+        // no selection, but still draggable so you can scroll away from it.
+        // Gated to at-rest above (`sections` is empty mid-transition), so the
+        // top of stack is the governing level here.
+        if let Some((_, y_off, h)) = self.sticky_header_at(self.stack.len() - 1, &sections) {
+            let y_rel = in_pt.y - header_height;
+            if y_rel >= y_off && y_rel < y_off + h {
+                self.pressed_item = None;
+                self.press_start = None;
+                self.long_press_fired = false;
+                self.disclosure_pressed = false;
+                self.disclosure_selection = false;
+                self.scroll.press(pt, None, cur_scroll_offset);
+                return Some(myid);
+            }
+        }
+
         let data_source = self.stack.last().unwrap().dsh.data_source.clone();
 
         // Figure out which item (if any) the tap lands on. A tap in the
@@ -1378,8 +1705,47 @@ impl ListGizmo {
         // Rail scrub: keep re-picking the section under the finger. Never falls
         // through to grab-scroll, so sliding the rail can't also fling the list.
         if self.rail_grab {
+            // Handoff: slide left off the rail and the same touch becomes an
+            // ordinary 1:1 content drag — jump to a section and fine-tune within
+            // it without lifting. `RAIL_HANDOFF_SLOP` keeps a wobble at the
+            // rail's edge from tripping it. One-way by design: once you're
+            // dragging content, sliding back doesn't re-arm the rail.
+            let rail_left = nodevec[myid].rect.width() - RAIL_WIDTH;
+            if in_pt.x < rail_left - RAIL_HANDOFF_SLOP {
+                self.rail_grab = false;
+                self.rail_label = None; // hides the callout
+                let header_height = self.effective_header_height();
+                let anchor = skia_safe::Point {
+                    x: in_pt.x,
+                    y: in_pt.y - header_height,
+                };
+                // Anchor on the *current* point and offset so the content
+                // doesn't jump on the frame we take over.
+                let offset = self.cur_scroll_offset();
+                self.scroll.begin_grab_scroll(anchor, offset);
+                return;
+            }
             self.rail_scrub(nodevec, myid, in_pt.y);
             return;
+        }
+
+        // Reverse handoff: a touch that began on the rail may slide back onto it
+        // and resume section jumping. Re-entry needs the finger fully back inside
+        // the rail (vs. `RAIL_HANDOFF_SLOP` past its edge to leave) — that gap is
+        // hysteresis, so jitter near the boundary can't flap between snapping and
+        // dragging. Crossing back *does* jump the list, because rail mode is
+        // absolute: your current y picks the section, exactly as a fresh touch
+        // there would. The callout reappears immediately to say where you landed.
+        if self.rail_gesture && !self.stack.is_empty() {
+            let rail_left = nodevec[myid].rect.width() - RAIL_WIDTH;
+            if in_pt.x >= rail_left {
+                self.rail_grab = true;
+                // Drop the body drag's anchor + accumulated velocity, so lifting
+                // from the rail can't fling and `update` won't ease a stale target.
+                self.scroll.stop_motion();
+                self.rail_scrub(nodevec, myid, in_pt.y);
+                return;
+            }
         }
 
         let header_height = self.effective_header_height();
