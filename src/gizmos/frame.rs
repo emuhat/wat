@@ -137,6 +137,10 @@ impl FrameGizmo {
         }
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.pressable.is_animating()
+    }
+
     pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {
         self.pressable.update();
 

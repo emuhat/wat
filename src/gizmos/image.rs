@@ -148,6 +148,12 @@ impl ImageGizmo {
         }
     }
 
+    /// An in-flight load owes a frame: `update` polls the channel, and the
+    /// image appears only on a frame that runs after it resolves.
+    pub fn is_animating(&self) -> bool {
+        self.image_receiver.is_some()
+    }
+
     pub fn update(&mut self, _nodevec: &Vec<WatNode>, _myid: usize) {
         if let Some(rx) = &mut self.image_receiver {
             match rx.try_recv() {

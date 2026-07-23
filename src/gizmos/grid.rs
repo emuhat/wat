@@ -178,6 +178,12 @@ impl GridGizmo {
         Rc::new(RefCell::new(g))
     }
 
+    /// Still owes frames: scroll motion, selection animation, or the
+    /// scrollbar's fade tail.
+    pub fn is_animating(&self) -> bool {
+        self.scroll.is_animating()
+    }
+
     pub fn set_data_source(&mut self, ds: Rc<dyn GridDataTrait>) {
         self.scroll.reset();
         self.scroll_offset = 0.0;

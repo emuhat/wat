@@ -92,6 +92,12 @@ impl SliderGizmo {
     /// Per-frame tick. Eases the displayed thumb toward the (predicted) finger
     /// position and commits the non-predicted eased value. No-op while idle so
     /// callers retain ownership of `slider_pos`.
+    /// While held, the smoother eases the thumb toward the finger on every
+    /// frame, so held == animating even if no new touch sample arrived.
+    pub fn is_animating(&self) -> bool {
+        self.pressed
+    }
+
     pub fn update(&mut self) {
         if !self.pressed {
             return;

@@ -107,6 +107,52 @@ impl Gizmo {
         }
     }
 
+    /// Whether this gizmo (or anything under it) still owes future frames —
+    /// a running transition, scroll momentum, a marquee mid-scroll, an async
+    /// load that hasn't landed. Drives `WatContainer::needs_redraw`, so a
+    /// gizmo that animates without reporting it here will appear frozen when
+    /// the host is idle-skipping frames.
+    ///
+    /// Hidden subtrees are skipped: they aren't drawn, so their animations
+    /// can't be visible. Note this deliberately walks *all* children, not just
+    /// the ones currently drawn (a switcher's off-screen page may still have
+    /// an image load in flight that should be picked up when it's shown).
+    pub fn is_animating(&self, nodevec: &Vec<WatNode>, myid: usize) -> bool {
+        if nodevec[myid].hidden.get() {
+            return false;
+        }
+
+        let self_animating = match self {
+            Gizmo::Button(rc) => rc.borrow().is_animating(),
+            Gizmo::Checkbox(rc) => rc.borrow().is_animating(),
+            Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().is_animating(),
+            Gizmo::Grid(rc) => rc.borrow().is_animating(),
+            Gizmo::Image(rc) => rc.borrow().is_animating(),
+            Gizmo::Label(rc) => rc.borrow().is_animating(),
+            Gizmo::List(rc) => rc.borrow().is_animating(),
+            Gizmo::Slider(rc) => rc.borrow().is_animating(),
+            Gizmo::Switcher(rc) => rc.borrow().is_animating(),
+            // Nothing time-varying of their own; they may still contain
+            // children that do, which the walk below covers.
+            Gizmo::CustomDraw(_)
+            | Gizmo::Dummy(_)
+            | Gizmo::Graph(_)
+            | Gizmo::Icon(_)
+            | Gizmo::LinearGradient(_)
+            | Gizmo::Rect(_)
+            | Gizmo::SimpleText(_)
+            | Gizmo::TabBar(_) => false,
+        };
+        if self_animating {
+            return true;
+        }
+
+        nodevec[myid]
+            .child_indices
+            .iter()
+            .any(|ci| nodevec[*ci].gizmo_node.is_animating(nodevec, *ci))
+    }
+
     /// Roll back a grab without firing its click / decision. Distinct from
     /// `ungrab` in that nothing is emitted: no button callback, no list item
     /// selection, no modal open/close. Used by hosts when an ambiguous

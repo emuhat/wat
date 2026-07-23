@@ -122,6 +122,12 @@ pub trait ListDataTrait {
     fn height_index(&self) -> Option<Rc<Vec<f32>>> {
         None
     }
+
+    /// Whether the source draws something time-varying of its own — a loading
+    /// spinner, say — and so needs a frame even when nothing else changed.
+    fn is_animating(&self) -> bool {
+        false
+    }
 }
 
 pub type ItemHandler = RefCell<Box<dyn FnMut(usize) -> Option<DataSourceAndHandler>>>;
@@ -1493,6 +1499,32 @@ impl ListGizmo {
         } else {
             0.0
         }
+    }
+
+    /// Still owes frames: a drill-in/out slide, scroll motion or the
+    /// scrollbar's fade tail, a press waiting on its long-press timer, an
+    /// active rail scrub, or a data source that is itself animating (the
+    /// browse spinner).
+    pub fn is_animating(&self) -> bool {
+        if !matches!(self.level_transition, LevelTransitionState::NotTransitioning) {
+            return true;
+        }
+        if self.scroll.is_animating() || self.rail_grab || self.pressed_item.is_some() {
+            return true;
+        }
+        if let Some(b) = &self.back_button {
+            if b.button.borrow().is_animating() {
+                return true;
+            }
+        }
+        if let Some(h) = &self.home_button {
+            if h.button.borrow().is_animating() {
+                return true;
+            }
+        }
+        self.stack
+            .iter()
+            .any(|e| e.dsh.data_source.is_animating())
     }
 
     pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {

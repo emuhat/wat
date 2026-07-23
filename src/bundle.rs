@@ -2,6 +2,7 @@ use crate::base::Resources;
 use crate::gizmo::Gizmo;
 use crate::node::WatNode;
 use anyhow::anyhow;
+use std::cell::Cell;
 
 pub struct GizmoWithId<'a> {
     pub gizmo: &'a Gizmo,
@@ -11,11 +12,41 @@ pub struct GizmoWithId<'a> {
 pub struct WatBundle {
     pub nodevec: Vec<WatNode>,
     pub resources: Resources,
+    /// Set whenever something changes that the next frame should show.
+    ///
+    /// Hosts skip the whole tick/render/present cycle when neither this nor
+    /// an in-flight animation says otherwise (see `WatContainer::needs_redraw`),
+    /// so *anything* that mutates gizmo state has to say so. Gizmo state is
+    /// public and written directly by host code, so there's no setter to hook
+    /// this onto — it's the caller's job. The cost of forgetting is a frame
+    /// that doesn't appear until something else asks for one; hosts are
+    /// expected to keep a periodic forced redraw as a backstop.
+    damage: Cell<bool>,
 }
 
 impl WatBundle {
     pub fn new(nodevec: Vec<WatNode>, resources: Resources) -> Self {
-        Self { nodevec, resources }
+        Self {
+            nodevec,
+            resources,
+            // Nothing has been drawn yet, so the first frame is always owed.
+            damage: Cell::new(true),
+        }
+    }
+
+    /// Declare that the next frame would look different from the last one.
+    pub fn request_redraw(&self) {
+        self.damage.set(true);
+    }
+
+    /// Whether a redraw has been requested since the last frame was drawn.
+    pub fn damage_pending(&self) -> bool {
+        self.damage.get()
+    }
+
+    /// Called by the container once a frame has actually been drawn.
+    pub(crate) fn clear_damage(&self) {
+        self.damage.set(false);
     }
 
     pub fn root_node(&self) -> &WatNode {
@@ -42,6 +73,9 @@ impl WatBundle {
     }
 
     pub fn set_hidden(&self, index: usize, hidden: bool) {
+        if self.nodevec[index].hidden.get() != hidden {
+            self.request_redraw();
+        }
         self.nodevec[index].set_hidden(hidden);
     }
 

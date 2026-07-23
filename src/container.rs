@@ -82,6 +82,34 @@ impl WatContainer {
         })
     }
 
+    /// Whether the next frame could differ from the one last drawn.
+    ///
+    /// Hosts use this to skip the entire tick/render/present cycle while the
+    /// UI is at rest. Two independent sources: an explicit `request_redraw`
+    /// (something changed) and a walk of the tree looking for in-flight
+    /// animations (something is *still* changing).
+    ///
+    /// Conservative in the safe direction — every "maybe" answers yes — but
+    /// it can only report what gizmos and callers tell it. Hosts should keep
+    /// a low-frequency forced redraw so a missed `request_redraw` costs a
+    /// late frame rather than a stuck screen.
+    pub fn needs_redraw(&self) -> bool {
+        if self.bundle.damage_pending() {
+            return true;
+        }
+        // An SVG still decoding will change the picture when it lands.
+        if self.bundle.resources.svg_cache.borrow().has_pending() {
+            return true;
+        }
+        let root = &self.bundle.nodevec[0];
+        root.gizmo_node.is_animating(&self.bundle.nodevec, 0)
+    }
+
+    /// Ask for one more frame. See `WatBundle::request_redraw`.
+    pub fn request_redraw(&self) {
+        self.bundle.request_redraw();
+    }
+
     pub fn render(&self, canvas: &skia_safe::Canvas) {
         canvas.clear(Color::BLACK);
 
@@ -97,14 +125,16 @@ impl WatContainer {
 
         self.render_frame(canvas);
 
-        // ... render or whatever ...
-        // let current_fps = self.fps.tick();
+        // Everything requested up to this point is now on screen. Anything
+        // that changes from here on has to ask again.
+        self.bundle.clear_damage();
     }
 
     pub fn cursor_moved(&mut self, point: skia_safe::Point) {
         if self.grab_path.is_empty() {
             return;
         }
+        self.bundle.request_redraw();
 
         let mut new_pt = point;
         let nodevec = &self.bundle.nodevec;
@@ -124,6 +154,7 @@ impl WatContainer {
     }
 
     pub fn start_grab(&mut self, point: skia_safe::Point) {
+        self.bundle.request_redraw();
         self.grabbed_id = self.find_grab(&self.bundle, point);
 
         if let Some(grabbed_id) = self.grabbed_id {
@@ -152,6 +183,9 @@ impl WatContainer {
     }
 
     pub fn release_grab(&mut self) {
+        // Release fires callbacks that can rebuild half the tree, quite apart
+        // from ending the press flash.
+        self.bundle.request_redraw();
         if let Some(grabbed_id) = self.grab_path.last() {
             self.bundle.nodevec[*grabbed_id].gizmo_node.ungrab();
         }

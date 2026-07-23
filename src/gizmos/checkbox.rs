@@ -166,6 +166,13 @@ impl CheckboxGizmo {
         }
     }
 
+    /// The press tint is drawn straight from `pressed` with no transition, so
+    /// nothing here animates on its own — state changes come through
+    /// find_grab / ungrab, which damage the tree directly.
+    pub fn is_animating(&self) -> bool {
+        false
+    }
+
     pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
         self.pressed = true;
         Some(myid)

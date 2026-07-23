@@ -436,6 +436,10 @@ impl ButtonGizmo {
         self.pressable.update();
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.pressable.is_animating()
+    }
+
     /// Returns true if this release constituted a legitimate click — i.e.
     /// the button was still in the pressed state at the moment of ungrab.
     /// Returns false if the user moved off the button before releasing

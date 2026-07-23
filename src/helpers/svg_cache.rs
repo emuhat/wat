@@ -66,6 +66,14 @@ impl SvgCache {
         None
     }
 
+    /// Whether any load is still in flight. Such an entry will change what's
+    /// drawn when it lands, so the host must keep frames coming until then.
+    pub fn has_pending(&self) -> bool {
+        self.entries
+            .values()
+            .any(|e| matches!(e, Entry::Loading(_)))
+    }
+
     /// Drain pending loads. Call once per frame before rendering. Any
     /// entries whose worker has completed flip from `Loading` to `Ready`
     /// (or `Failed`) and become visible to the next `get()`.

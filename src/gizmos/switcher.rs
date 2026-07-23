@@ -43,6 +43,10 @@ impl SwitcherGizmo {
         None // nothing grabbed
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.active_switch.is_some()
+    }
+
     pub fn update(&mut self, nodevec: &Vec<WatNode>, myid: usize) {
         let me = &nodevec[myid];
 

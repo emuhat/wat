@@ -106,6 +106,12 @@ impl Pressable {
         self.pressed = now_pressed;
     }
 
+    /// Still owes frames: a press flash is animating, or the finger is down
+    /// and a long-press timer is waiting to fire.
+    pub fn is_animating(&self) -> bool {
+        self.transition.is_some() || (self.pressed && self.on_long_press.is_some())
+    }
+
     pub fn update(&mut self) {
         let mut done = false;
         if let Some(transition) = &mut self.transition {

@@ -28,7 +28,21 @@ pub struct LabelGizmo {
     /// the string measuring candidate lines, so it's cached and only redone
     /// when the text or the available width actually changes.
     wrap_cache: Option<WrapCache>,
+    /// When this label was last *rendered* while its marquee was overflowing,
+    /// i.e. actually scrolling.
+    ///
+    /// Whether the text overflows depends on its measured width, which isn't
+    /// known until render time — hence recording it there. It's a timestamp
+    /// rather than a flag because a label can stop being rendered without ever
+    /// getting the chance to clear one: switch away from a page holding a
+    /// scrolling label and it would claim to be animating forever, which would
+    /// keep the host redrawing forever. Going stale fixes that by itself.
+    marquee_scrolling_at: Option<Instant>,
 }
+
+/// How long after its last scrolling render a marquee label keeps asking for
+/// frames. Only needs to outlast one frame interval; the rest is slack.
+const MARQUEE_ANIMATING_TTL: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct WrapCache {
     text: String,
@@ -62,6 +76,7 @@ impl LabelGizmo {
                 canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
 
                 if self.wrap {
+                    self.marquee_scrolling_at = None;
                     // Inlined rather than a `&mut self` helper so the borrow
                     // checker can see that only `wrap_cache` is written while
                     // `text` still borrows `self.text`.
@@ -97,6 +112,7 @@ impl LabelGizmo {
                     let shaped = resources.shape_text(font, text);
                     let bounds = shaped.bounds;
                     let overflowing = self.marquee && bounds.width() > rect.width();
+                    self.marquee_scrolling_at = overflowing.then(Instant::now);
                     let xoff = if overflowing {
                         if self.last_text_for_marquee.as_deref() != Some(text.as_str()) {
                             self.last_text_for_marquee = Some(text.clone());
@@ -139,6 +155,16 @@ impl LabelGizmo {
             marquee_start: None,
             last_text_for_marquee: None,
             wrap_cache: None,
+            marquee_scrolling_at: None,
+        }
+    }
+
+    /// A marquee label mid-scroll redraws every frame; everything else about a
+    /// label changes only when its text or color is written.
+    pub fn is_animating(&self) -> bool {
+        match self.marquee_scrolling_at {
+            Some(t) => t.elapsed() < MARQUEE_ANIMATING_TTL,
+            None => false,
         }
     }
 

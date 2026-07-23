@@ -132,6 +132,20 @@ impl ScrollController {
         self.last_scroll_activity
     }
 
+    /// Still owes frames: a selection animation, an active drag, kinetic
+    /// momentum, or the scrollbar still fading out after the last movement.
+    pub fn is_animating(&self) -> bool {
+        if !matches!(self.state, State::Idle) {
+            return true;
+        }
+        match self.last_scroll_activity {
+            Some(t) => {
+                t.elapsed().as_secs_f32() < SCROLLBAR_HOLD_SECONDS + SCROLLBAR_FADE_SECONDS
+            }
+            None => false,
+        }
+    }
+
     /// Press / grab-start. `pt` is in content space (same space used by the
     /// caller's hit test). `hit` is the caller's hit-test result: `Some(idx)`
     /// if the tap landed on a selectable item, `None` otherwise. Always
