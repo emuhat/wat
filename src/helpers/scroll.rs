@@ -56,6 +56,19 @@ struct GrabData {
     /// Eases the displayed offset toward the latest clamped target (set by
     /// `drag` from the sparse touch samples). `update` ticks it each frame.
     smoother: Smoother,
+    /// Finger-y of the last processed sample. `drag` integrates the offset from
+    /// per-sample *deltas* (rather than mapping absolute finger position) so a
+    /// gain that varies mid-drag — the distance-from-rail precision scrub —
+    /// re-scales future motion without retroactively jumping the content.
+    last_sample_y: f32,
+    /// Accumulated content displacement from `initial_scroll_offset`, in content
+    /// px (i.e. after gain is applied). Clamped to the scroll range each sample
+    /// so overshoot at the ends never becomes dead travel on reversal.
+    accum_offset: f32,
+    /// Gain applied on the most recent sample. On release the fling velocity is
+    /// scaled by it, so a flick from deep in the precision zone throws gently
+    /// (content moved slower than the finger) instead of at full finger speed.
+    last_gain: f32,
 }
 
 struct KineticData {
@@ -169,6 +182,9 @@ impl ScrollController {
             velocity_tracker: VelocityTracker::new(),
             initial_scroll_offset,
             smoother: Smoother::new(DRAG_SMOOTHING, initial_scroll_offset),
+            last_sample_y: pt.y,
+            accum_offset: 0.0,
+            last_gain: 1.0,
         });
         self.state = new_state;
         true
@@ -177,9 +193,17 @@ impl ScrollController {
     /// Pointer moved during a grab. Updates `*scroll_offset` (clamped) and
     /// transitions select-ish states to `GrabScrolling` once the finger has
     /// traveled past the drag threshold.
+    ///
+    /// `gain` scales finger motion into content motion for *this* sample: 1.0 is
+    /// the ordinary 1:1 drag; below 1.0 is a precision scrub (the content trails
+    /// the finger, so each finger-length buys finer positioning). Callers with
+    /// no precision behavior pass 1.0 and get exactly the old feel. Because the
+    /// offset is integrated from per-sample deltas, `gain` may change every
+    /// sample without the content jumping.
     pub fn drag(
         &mut self,
         pt: Point,
+        gain: f32,
         view_height: f32,
         content_height: f32,
         scroll_offset: &mut f32,
@@ -188,21 +212,38 @@ impl ScrollController {
             return;
         }
 
-        let (y_diff, initial) = {
+        let (total_dy, target) = {
             let grab = self.grab_data.as_mut().unwrap();
             grab.velocity_tracker.add_sample(pt);
-            (pt.y - grab.grab_pt.y, grab.initial_scroll_offset)
+
+            // Integrate this sample's delta (gained) rather than mapping the
+            // absolute finger position. Re-deriving `accum_offset` from the
+            // clamped target keeps the two ends hard — overshoot never turns
+            // into dead travel you have to unwind before the list moves back.
+            let dy = pt.y - grab.last_sample_y;
+            grab.last_sample_y = pt.y;
+            grab.last_gain = gain;
+            grab.accum_offset += dy * gain;
+            let target = Self::clamp_offset(
+                grab.initial_scroll_offset + grab.accum_offset,
+                view_height,
+                content_height,
+            );
+            grab.accum_offset = target - grab.initial_scroll_offset;
+
+            // Threshold is measured on raw finger travel, not gained motion, so
+            // press-vs-scroll disambiguation is unaffected by precision mode.
+            (pt.y - grab.grab_pt.y, target)
         };
 
         // Record where the finger wants the content (clamped), but don't snap
         // the offset here — `update` eases toward this target every frame (and
         // owns the actual `*scroll_offset` write + activity timestamp), so a
         // ~30Hz sample feed renders as smooth ~67Hz motion.
-        let target = Self::clamp_offset(initial + y_diff, view_height, content_height);
         self.grab_data.as_mut().unwrap().smoother.set_target(target);
         let _ = scroll_offset; // offset is advanced in `update`, not here
 
-        if y_diff.abs() > SCROLL_DRAG_THRESHOLD {
+        if total_dy.abs() > SCROLL_DRAG_THRESHOLD {
             match &self.state {
                 State::PreSelecting(_) | State::Selecting(_) => {
                     self.state = State::GrabScrolling;
@@ -237,6 +278,9 @@ impl ScrollController {
             velocity_tracker: VelocityTracker::new(),
             initial_scroll_offset,
             smoother: Smoother::new(DRAG_SMOOTHING, initial_scroll_offset),
+            last_sample_y: pt.y,
+            accum_offset: 0.0,
+            last_gain: 1.0,
         });
         self.state = State::GrabScrolling;
     }
@@ -251,10 +295,14 @@ impl ScrollController {
                 let mut next = State::Idle;
                 if let Some(grab) = &self.grab_data {
                     if let Some(v) = grab.velocity_tracker.compute_velocity() {
-                        if v.y.abs() > KINETIC_SCROLLING_THRESHOLD {
+                        // The tracker measures finger velocity; the content moved
+                        // at finger × gain, so the fling inherits the release gain.
+                        // Releasing deep in the precision zone throws gently.
+                        let vy = v.y * grab.last_gain;
+                        if vy.abs() > KINETIC_SCROLLING_THRESHOLD {
                             next = State::KineticScrolling(KineticData {
                                 time: Instant::now(),
-                                scroll_velocity: v.y,
+                                scroll_velocity: vy,
                             });
                         }
                     }

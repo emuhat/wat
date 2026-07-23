@@ -581,7 +581,7 @@ impl GridGizmo {
         let content_h = self.content_height(&rect);
         let view_h = rect.height();
         self.scroll
-            .drag(in_pt, view_h, content_h, &mut self.scroll_offset);
+            .drag(in_pt, 1.0, view_h, content_h, &mut self.scroll_offset);
     }
 
     pub fn ungrab(&mut self) {

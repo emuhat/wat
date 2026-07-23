@@ -51,6 +51,23 @@ const RAIL_LABEL_MAX_PX: f32 = 15.0;
 /// muted, because the rail is an affordance rather than content.
 const RAIL_LETTER_ALPHA: u8 = 150;
 
+/// Distance-from-rail precision scrub. Only a gesture that *began* on the rail
+/// (`rail_gesture`) and has handed off to content dragging gets this; a plain
+/// row drag is always 1:1. The further left of the rail the finger sits, the
+/// smaller the gain, so one finger-length of travel buys finer positioning —
+/// the rail jumps you to a section, then sliding left lets you nudge within it.
+///
+/// Gain is `PRECISION_MAX_GAIN` at the handoff boundary and falls linearly to
+/// `PRECISION_MIN_GAIN` over `PRECISION_FALLOFF_PX` of leftward travel, then
+/// floors there for the rest of the width. The takeover has no *position* jump
+/// regardless (deltas are integrated from the anchor); the max just sets how
+/// fast the content moves the instant you slide off the rail. Above 1.0 the
+/// near-rail drag is amplified — coarse and quick right by the rail, fine as you
+/// pull left — which suits jumping to a section then honing in.
+const PRECISION_MAX_GAIN: f32 = 2.5;
+const PRECISION_MIN_GAIN: f32 = 0.18;
+const PRECISION_FALLOFF_PX: f32 = 280.0;
+
 // Diagnostic [list] render timing, gated behind `render_debug_enabled()`
 // (WAT_SCROLL_DEBUG / neptune --stats). Rate-limited to ~2/sec so the log stays
 // readable while still reflecting live frame costs.
@@ -434,6 +451,18 @@ impl ListGizmo {
     /// Content-space y of the top of item `index` (y=0 is the top of item 0).
     fn content_y_of_index(ds: &dyn ListDataTrait, index: usize) -> f32 {
         (0..index.min(ds.len())).map(|i| ds.item_height(i)).sum()
+    }
+
+    /// Precision-scrub gain for a content drag at list-local x `x`, given the
+    /// list width. Distance is measured left of the rail handoff boundary, so the
+    /// gain is `PRECISION_MAX_GAIN` the instant the rail hands off and eases down
+    /// to `PRECISION_MIN_GAIN` as the finger pulls left. Callers only apply this
+    /// to a rail-originated gesture; everyone else uses a flat 1.0.
+    fn precision_gain(width: f32, x: f32) -> f32 {
+        let ref_x = width - RAIL_WIDTH - RAIL_HANDOFF_SLOP;
+        let dist = (ref_x - x).max(0.0);
+        let t = (dist / PRECISION_FALLOFF_PX).clamp(0.0, 1.0);
+        PRECISION_MIN_GAIN + (PRECISION_MAX_GAIN - PRECISION_MIN_GAIN) * (1.0 - t)
     }
 
     /// Handle a touch at list-local `local_y` on the fast-scroll rail: pick the
@@ -1881,10 +1910,22 @@ impl ListGizmo {
             }
         }
 
+        // Distance-from-rail precision, but *only* for a gesture that began on
+        // the rail (`rail_gesture`) and has since handed off to dragging. A plain
+        // row drag — one that never touched the rail — stays a flat 1:1 scroll,
+        // exactly as before. `precision_gain` peaks at `PRECISION_MAX_GAIN` right
+        // at the handoff boundary; the takeover still has no position jump (the
+        // offset integrates from the anchor), only a faster initial follow.
+        let gain = if self.rail_gesture {
+            Self::precision_gain(nodevec[myid].rect.width(), in_pt.x)
+        } else {
+            1.0
+        };
+
         let (view_height, content_height) = self.view_and_content_height(nodevec, myid);
         let last = self.stack.last_mut().unwrap();
         self.scroll
-            .drag(pt, view_height, content_height, &mut last.scroll_offset);
+            .drag(pt, gain, view_height, content_height, &mut last.scroll_offset);
     }
 }
 
