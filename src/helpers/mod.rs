@@ -5,6 +5,7 @@ pub mod scroll;
 pub mod smoother;
 pub mod svg;
 pub mod svg_cache;
+pub mod text_cache;
 pub mod transition;
 pub mod velocity_tracker;
 pub mod wrap;

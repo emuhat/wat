@@ -109,6 +109,19 @@ pub trait ListDataTrait {
     /// populate its internal layout cache. Default impl is a no-op for
     /// uniform-height data sources.
     fn ensure_layout(&self, _resources: &Resources, _width: f32) {}
+
+    /// Cumulative row offsets: `[0, h0, h0+h1, ..., total]`, i.e. `len() + 1`
+    /// entries, where entry `i` is the content-space y of row `i`'s top.
+    ///
+    /// Sources that already keep per-row heights (anything with a layout
+    /// cache) can hand the prefix sums over for free, which turns the list's
+    /// total-height and hit-test queries from a walk over every row on every
+    /// frame into an O(1) lookup or an O(log n) search. Returning `None` — the
+    /// default — keeps the walking fallback, so no existing source has to
+    /// change. The returned vector must be consistent with `item_height`.
+    fn height_index(&self) -> Option<Rc<Vec<f32>>> {
+        None
+    }
 }
 
 pub type ItemHandler = RefCell<Box<dyn FnMut(usize) -> Option<DataSourceAndHandler>>>;
@@ -243,18 +256,31 @@ pub struct ListGizmo {
 }
 
 impl ListGizmo {
-    /// Total content height across all items.
-    /// TODO: prefix-sum cache if lists ever grow beyond ~a few thousand items.
+    /// The source's prefix-sum index, but only when it agrees with `len()`.
+    /// Anything else falls back to walking — a stale index would put rows in
+    /// the wrong place, which is far worse than being slow.
+    fn checked_height_index(ds: &dyn ListDataTrait) -> Option<Rc<Vec<f32>>> {
+        ds.height_index().filter(|i| i.len() == ds.len() + 1)
+    }
+
+    /// Total content height across all items. O(1) when the source provides
+    /// a `height_index`; otherwise walks.
     fn content_height(ds: &dyn ListDataTrait) -> f32 {
+        if let Some(index) = Self::checked_height_index(ds) {
+            return index.last().copied().unwrap_or(0.0);
+        }
         (0..ds.len()).map(|i| ds.item_height(i)).sum()
     }
 
     /// Which item occupies content-space y `target_y` (where y=0 is the top
     /// of item 0). Returns None if `target_y` is negative or past the end.
-    /// TODO: prefix-sum cache + binary search if lists ever grow beyond ~a few thousand items.
+    /// O(log n) when the source provides a `height_index`; otherwise walks.
     fn item_at_y(ds: &dyn ListDataTrait, target_y: f32) -> Option<usize> {
         if target_y < 0.0 {
             return None;
+        }
+        if let Some(index) = Self::checked_height_index(ds) {
+            return Self::item_at_y_indexed(&index, target_y);
         }
         let mut acc = 0.0;
         for i in 0..ds.len() {
@@ -265,6 +291,28 @@ impl ListGizmo {
             acc += h;
         }
         None
+    }
+
+    /// Binary-search a prefix-sum index for the row containing `target_y`.
+    /// `index` has `len + 1` entries; the last is the total height, so any
+    /// `target_y` at or past it is off the end of the list.
+    fn item_at_y_indexed(index: &[f32], target_y: f32) -> Option<usize> {
+        let n = index.len().checked_sub(1)?;
+        if n == 0 || target_y >= index[n] {
+            return None;
+        }
+        // Largest i with index[i] <= target_y.
+        let mut lo = 0usize;
+        let mut hi = n - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if index[mid] <= target_y {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Some(lo)
     }
 
     /// Returns (first_visible, last_visible_exclusive, y_of_first_visible).
@@ -280,6 +328,23 @@ impl ListGizmo {
         let top_visible = -scroll;
         let bottom_visible = top_visible + list_h;
         let n = ds.len();
+
+        // With a prefix-sum index this is two binary searches instead of a
+        // walk over every row above the viewport — which, scrolled deep into
+        // a large library, was the single most expensive thing the list did
+        // per frame.
+        if let Some(index) = Self::checked_height_index(ds) {
+            let first = match Self::item_at_y_indexed(&index, top_visible.max(0.0)) {
+                Some(i) => i,
+                None => return (0, 0, 0.0), // scrolled past the end, or empty
+            };
+            let mut last_plus_one = first;
+            while last_plus_one < n && index[last_plus_one] < bottom_visible {
+                last_plus_one += 1;
+            }
+            return (first, last_plus_one, index[first]);
+        }
+
         let mut first: Option<(usize, f32)> = None;
         let mut last_plus_one = n;
         let mut acc = 0.0;
@@ -467,9 +532,11 @@ impl ListGizmo {
                 c.g(),
                 c.b(),
             ));
-            let (w, _) = font.measure_str(label, Some(&paint));
+            let shaped = resources.shape_text(&font, label);
             let y = body_top + slot * i as f32 + (slot - line_h) * 0.5 - metrics.ascent;
-            canvas.draw_str(label, Point::new(cx - w * 0.5, y), &font, &paint);
+            if let Some(blob) = &shaped.blob {
+                canvas.draw_text_blob(blob, (cx - shaped.width * 0.5, y), &paint);
+            }
         }
     }
 
@@ -658,14 +725,17 @@ impl ListGizmo {
             let title_right = header_rect.right() - right_margin;
             let available = (title_right - title_left).max(0.0);
 
+            // Every measure here goes through the shared shaped-text cache.
+            // The truncation search re-tests the same prefixes on every frame,
+            // so after the first frame the whole path is cache hits.
             let title = data_source.header_text();
-            let (text_width, _) = primary_font.measure_str(title, Some(&paint));
+            let text_width = resources.shape_text(primary_font, title).width;
 
             let draw_title: String = if text_width <= available {
                 title.to_string()
             } else {
                 let ellipsis = "…";
-                let (ew, _) = primary_font.measure_str(ellipsis, Some(&paint));
+                let ew = resources.shape_text(primary_font, ellipsis).width;
                 let budget = available - ew;
                 let chars: Vec<char> = title.chars().collect();
                 let mut lo = 0usize;
@@ -673,21 +743,22 @@ impl ListGizmo {
                 while lo < hi {
                     let mid = (lo + hi + 1) / 2;
                     let s: String = chars[..mid].iter().collect();
-                    let (w, _) = primary_font.measure_str(&s, Some(&paint));
+                    let w = resources.shape_text(primary_font, &s).width;
                     if w <= budget { lo = mid; } else { hi = mid - 1; }
                 }
                 format!("{}{}", chars[..lo].iter().collect::<String>(), ellipsis)
             };
 
-            let (draw_width, _) = primary_font.measure_str(&draw_title, Some(&paint));
-            let text_x = title_left + (available - draw_width) * 0.5;
+            let shaped = resources.shape_text(primary_font, &draw_title);
+            let text_x = title_left + (available - shaped.width) * 0.5;
 
-            canvas.draw_str(
-                &draw_title,
-                Point::new(text_x, header_rect.y() + text_yoff),
-                &primary_font,
-                &paint,
-            );
+            if let Some(blob) = &shaped.blob {
+                canvas.draw_text_blob(
+                    blob,
+                    (text_x, header_rect.y() + text_yoff),
+                    &paint,
+                );
+            }
         }
     }
 
@@ -783,24 +854,37 @@ impl ListGizmo {
         let ds = entry.dsh.data_source.as_ref();
         let scroll_top = -entry.scroll_offset;
 
-        // One pass, stopping as soon as we're past the viewport top: find the
-        // last section header at or above `scroll_top` (the current section),
-        // and the y of the next one (the incoming section, if any).
+        // Find the last section header at or above `scroll_top` (the current
+        // section) and the y of the next one (the incoming section, if any).
+        // With a prefix-sum index each header's y is a lookup, so this visits
+        // only the section rows; otherwise it has to accumulate every row.
         let mut cur: Option<usize> = None;
         let mut next_y: Option<f32> = None;
-        let mut si = 0usize;
-        let mut acc = 0.0f32;
-        for i in 0..ds.len() {
-            if si < sections.len() && sections[si].0 == i {
-                if acc <= scroll_top {
-                    cur = Some(i);
-                    si += 1;
+        if let Some(index) = Self::checked_height_index(ds) {
+            for (row, _) in sections {
+                let y = index[*row];
+                if y <= scroll_top {
+                    cur = Some(*row);
                 } else {
-                    next_y = Some(acc);
+                    next_y = Some(y);
                     break;
                 }
             }
-            acc += ds.item_height(i);
+        } else {
+            let mut si = 0usize;
+            let mut acc = 0.0f32;
+            for i in 0..ds.len() {
+                if si < sections.len() && sections[si].0 == i {
+                    if acc <= scroll_top {
+                        cur = Some(i);
+                        si += 1;
+                    } else {
+                        next_y = Some(acc);
+                        break;
+                    }
+                }
+                acc += ds.item_height(i);
+            }
         }
 
         let item_index = cur?;
@@ -1769,5 +1853,140 @@ impl ListGizmo {
         let last = self.stack.last_mut().unwrap();
         self.scroll
             .drag(pt, view_height, content_height, &mut last.scroll_offset);
+    }
+}
+
+#[cfg(test)]
+mod height_index_tests {
+    use super::*;
+
+    /// Same rows either way; `indexed` only decides whether the prefix-sum
+    /// fast path or the walking fallback gets exercised. Any disagreement
+    /// between the two is a bug in the fast path.
+    struct Fake {
+        heights: Vec<f32>,
+        indexed: bool,
+    }
+
+    impl Fake {
+        fn new(heights: Vec<f32>, indexed: bool) -> Self {
+            Self { heights, indexed }
+        }
+    }
+
+    impl ListDataTrait for Fake {
+        fn len(&self) -> usize {
+            self.heights.len()
+        }
+        fn item_height(&self, index: usize) -> f32 {
+            self.heights[index]
+        }
+        fn render_item(
+            &self,
+            _canvas: &skia_safe::canvas::Canvas,
+            _resources: &Resources,
+            _index: usize,
+            _rect: &skia_safe::Rect,
+            _selection_alpha: u8,
+            _disclosure_alpha: u8,
+        ) {
+        }
+        fn height_index(&self) -> Option<Rc<Vec<f32>>> {
+            if !self.indexed {
+                return None;
+            }
+            let mut offsets = Vec::with_capacity(self.heights.len() + 1);
+            let mut acc = 0.0;
+            offsets.push(acc);
+            for h in &self.heights {
+                acc += h;
+                offsets.push(acc);
+            }
+            Some(Rc::new(offsets))
+        }
+    }
+
+    fn cases() -> Vec<Vec<f32>> {
+        vec![
+            vec![],
+            vec![50.0],
+            vec![50.0; 40],
+            // Mixed heights, like a browse list with short section headers
+            // among two-line rows.
+            (0..60)
+                .map(|i| if i % 7 == 0 { 32.0 } else { 76.0 })
+                .collect(),
+        ]
+    }
+
+    #[test]
+    fn indexed_matches_walking() {
+        for heights in cases() {
+            let walk = Fake::new(heights.clone(), false);
+            let idx = Fake::new(heights.clone(), true);
+            let total: f32 = heights.iter().sum();
+
+            assert_eq!(
+                ListGizmo::content_height(&walk),
+                ListGizmo::content_height(&idx),
+                "content_height disagrees for {} rows",
+                heights.len()
+            );
+
+            let mut y = -40.0;
+            while y < total + 40.0 {
+                assert_eq!(
+                    ListGizmo::item_at_y(&walk, y),
+                    ListGizmo::item_at_y(&idx, y),
+                    "item_at_y disagrees at y={y} for {} rows",
+                    heights.len()
+                );
+                y += 7.0;
+            }
+
+            for &list_h in &[0.0f32, 1.0, 100.0, 480.0, 5000.0] {
+                let mut scroll = 40.0;
+                while scroll > -(total + 80.0) {
+                    assert_eq!(
+                        ListGizmo::visible_range(&walk, scroll, list_h),
+                        ListGizmo::visible_range(&idx, scroll, list_h),
+                        "visible_range disagrees at scroll={scroll} list_h={list_h} \
+                         for {} rows",
+                        heights.len()
+                    );
+                    scroll -= 13.0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inconsistent_index_falls_back_to_walking() {
+        struct Liar;
+        impl ListDataTrait for Liar {
+            fn len(&self) -> usize {
+                3
+            }
+            fn item_height(&self, _index: usize) -> f32 {
+                10.0
+            }
+            fn render_item(
+                &self,
+                _c: &skia_safe::canvas::Canvas,
+                _r: &Resources,
+                _i: usize,
+                _rect: &skia_safe::Rect,
+                _s: u8,
+                _d: u8,
+            ) {
+            }
+            fn height_index(&self) -> Option<Rc<Vec<f32>>> {
+                // Stale: describes 10 rows while len() says 3.
+                Some(Rc::new((0..=10).map(|i| i as f32 * 10.0).collect()))
+            }
+        }
+        // The walking answer (3 rows x 10px) must win over the stale index.
+        assert_eq!(ListGizmo::content_height(&Liar), 30.0);
+        assert_eq!(ListGizmo::visible_range(&Liar, 0.0, 100.0), (0, 3, 0.0));
     }
 }

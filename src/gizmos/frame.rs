@@ -13,6 +13,55 @@ fn f32_to_u8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Slack added to a computed layer bound, in px. Node rects describe layout,
+/// not ink: drop shadows, icon glows and antialiased strokes all paint a
+/// little outside the rect that produced them. This is sized to cover the
+/// largest of those in the gizmo set (the album-art shadow, sigma 10, which
+/// reaches ~3 sigma).
+const LAYER_BLEED: f32 = 32.0;
+
+/// Snap a layer bound outward to whole pixels.
+///
+/// A `save_layer` with fractional bounds gives the offscreen a fractional
+/// origin, which shifts the sampling phase of everything drawn into it — icon
+/// images and glyph edges come out a shade different from the same content
+/// drawn into a clip-sized (pixel-aligned) layer. Rounding out keeps the layer
+/// origin on the pixel grid, which is the best we can do from here — the CTM
+/// translation it's combined with may still be fractional.
+pub(crate) fn whole_pixels(rect: Rect) -> Rect {
+    Rect::from_ltrb(
+        rect.left().floor(),
+        rect.top().floor(),
+        rect.right().ceil(),
+        rect.bottom().ceil(),
+    )
+}
+
+/// Union of `idx`'s rect with every visible descendant's, expressed in the
+/// coordinate space `idx`'s own rect lives in (i.e. its parent's).
+///
+/// Children are positioned relative to their parent and are *not* clipped to
+/// it, so a child may stick out — the noise-slot icon sits at y = -8, above
+/// its frame. Walking the subtree is what makes the layer bound safe.
+fn subtree_bounds(nodevec: &Vec<WatNode>, idx: usize) -> Rect {
+    let node = &nodevec[idx];
+    let mut bounds = node.rect;
+    let (dx, dy) = (node.rect.left(), node.rect.top());
+    for &cindex in &node.child_indices {
+        if nodevec[cindex].hidden.get() {
+            continue;
+        }
+        let child = subtree_bounds(nodevec, cindex);
+        bounds.join(Rect::from_ltrb(
+            child.left() + dx,
+            child.top() + dy,
+            child.right() + dx,
+            child.bottom() + dy,
+        ));
+    }
+    bounds
+}
+
 pub struct FrameGizmo {
     pub alpha: Option<f32>,
     pub enabled: bool,
@@ -29,12 +78,38 @@ impl FrameGizmo {
         canvas: &skia_safe::canvas::Canvas,
         resources: &Resources,
     ) {
-        if let Some(alpha) = self.alpha {
-            canvas.save_layer_alpha(None, f32_to_u8(alpha) as u32);
-        }
-
         let me = &nodevec[myid];
         let rect = &me.rect;
+
+        // A fully transparent frame contributes nothing — don't build a layer
+        // and don't walk the subtree. (The noise page keeps six slots parked
+        // at alpha 0.0, so this is a real saving, not a corner case.)
+        if self.alpha.is_some_and(|a| a <= 0.0) {
+            return;
+        }
+
+        // A layer is only needed to composite the subtree *as a group* at a
+        // partial alpha. At alpha 1.0 the group composite is identical to
+        // drawing the children straight onto the canvas, so the offscreen is
+        // pure cost — and callers do leave frames sitting at Some(1.0)
+        // indefinitely (a populated noise slot does exactly that), which
+        // otherwise means a full-screen offscreen every frame, forever.
+        let needs_layer = self.alpha.is_some_and(|a| a < 1.0);
+
+        // Bound the layer to what this frame can actually paint. `None` asks
+        // Skia for a layer the size of the current clip — a full-screen
+        // offscreen for every frame that happens to be mid-fade, which the
+        // Pi's GPU pays for in both allocation and bandwidth.
+        //
+        // This clips nothing (see `subtree_bounds`), but it does shift the
+        // antialiasing of glyphs and icons inside the layer by up to 30/255 on
+        // edge pixels, because Skia rounds the layer's device bounds out and
+        // the offscreen no longer shares the clip's subpixel phase. No geometry
+        // moves, and it only applies while a fade is actually running.
+        if needs_layer {
+            let bounds = subtree_bounds(nodevec, myid).with_outset((LAYER_BLEED, LAYER_BLEED));
+            canvas.save_layer_alpha(whole_pixels(bounds), f32_to_u8(self.alpha.unwrap()) as u32);
+        }
         me.render_bg(canvas, &resources);
 
         canvas.save();
@@ -57,7 +132,7 @@ impl FrameGizmo {
 
         canvas.restore();
 
-        if self.alpha.is_some() {
+        if needs_layer {
             canvas.restore();
         }
     }

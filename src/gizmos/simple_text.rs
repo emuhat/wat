@@ -33,13 +33,13 @@ impl SimpleTextGizmo {
         paint.set_anti_alias(true);
         paint.set_color(self.color.resolve(resources));
 
-        let (text_width, bounds) = font.measure_str(&self.value, Some(&paint));
-        let x = rect.left() + (rect.width() - text_width) * self.align;
-        let text_height = bounds.height();
+        let shaped = resources.shape_text(&font, &self.value);
+        let x = rect.left() + (rect.width() - shaped.width) * self.align;
+        let text_height = shaped.bounds.height();
         let y = rect.top() + (rect.height() + text_height) / 2.0;
 
-        if let Some(blob) = skia_safe::TextBlob::from_str(&self.value, &font) {
-            canvas.draw_text_blob(&blob, (x, y), &paint);
+        if let Some(blob) = &shaped.blob {
+            canvas.draw_text_blob(blob, (x, y), &paint);
         }
     }
 

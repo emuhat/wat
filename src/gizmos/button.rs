@@ -152,6 +152,23 @@ impl ButtonGizmo {
         Self::from_parsed(props, resources)
     }
 
+    /// How far outside its rect this button can paint, in px. Both shapes draw
+    /// a blurred drop shadow when `shadow` is set; a Gaussian mask filter
+    /// reaches about 3 sigma past the offset edge.
+    fn ink_bleed(&self) -> f32 {
+        if !self.shadow {
+            return 0.0;
+        }
+        match self.shape {
+            // draw_rounded_rect's shadow is hardcoded: offset (4, 4), blur 10.
+            ButtonShape::RoundedRect => 4.0 + 10.0 * 3.0,
+            ButtonShape::Circle => {
+                self.shadow_offset_x.abs().max(self.shadow_offset_y.abs())
+                    + self.shadow_blur_radius * 3.0
+            }
+        }
+    }
+
     fn draw_circle(
         &self,
         rect: &skia_safe::Rect,
@@ -303,7 +320,13 @@ impl ButtonGizmo {
             return;
         }
         if !self.enabled {
-            canvas.save_layer_alpha(None, 102); // ~0.4
+            // Bounded to the button plus whatever its shadow reaches. `None`
+            // would allocate a layer the size of the whole clip — the screen —
+            // just to dim one button, and the EQ page keeps two permanently
+            // disabled. Same AA caveat as FrameGizmo's layer bound.
+            let bleed = self.ink_bleed();
+            let bounds = crate::gizmos::frame::whole_pixels(rect.with_outset((bleed, bleed)));
+            canvas.save_layer_alpha(bounds, 102); // ~0.4
         }
 
         match self.shape {
@@ -378,14 +401,14 @@ impl ButtonGizmo {
             text_paint.set_anti_alias(true);
             text_paint.set_color(self.text_color.resolve(&resources));
 
-            let (text_width, bounds) = font_ref.measure_str(text, Some(&text_paint));
-            let x = rect.left() + (rect.width() - text_width) / 2.0;
-            let y = rect.top() + (rect.height() + bounds.height()) / 2.0;
+            let shaped = resources.shape_text(font_ref, text);
+            let x = rect.left() + (rect.width() - shaped.width) / 2.0;
+            let y = rect.top() + (rect.height() + shaped.bounds.height()) / 2.0;
 
-            if let Some(blob) = skia_safe::TextBlob::from_str(text, font_ref) {
+            if let Some(blob) = &shaped.blob {
                 canvas.save();
                 canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
-                canvas.draw_text_blob(&blob, (x, y), &text_paint);
+                canvas.draw_text_blob(blob, (x, y), &text_paint);
                 canvas.restore();
             }
         }

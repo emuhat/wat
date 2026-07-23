@@ -90,6 +90,9 @@ impl WatContainer {
         // visible to `SvgCache::get()` calls made during render.
         self.bundle.resources.svg_cache.borrow_mut().tick();
 
+        // Ages out shaped-text entries nothing has drawn in a while.
+        self.bundle.resources.text_cache.borrow_mut().tick();
+
         self.update_tree();
 
         self.render_frame(canvas);

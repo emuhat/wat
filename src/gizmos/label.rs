@@ -6,7 +6,7 @@ use crate::node::WatNode;
 use crate::parse_helpers;
 use skia_safe::Color;
 use skia_safe::Paint;
-use skia_safe::Point;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -24,6 +24,16 @@ pub struct LabelGizmo {
     marquee: bool,
     marquee_start: Option<Instant>,
     last_text_for_marquee: Option<String>,
+    /// Word-wrapped line breaks for the current (text, width). Wrapping walks
+    /// the string measuring candidate lines, so it's cached and only redone
+    /// when the text or the available width actually changes.
+    wrap_cache: Option<WrapCache>,
+}
+
+struct WrapCache {
+    text: String,
+    width: f32,
+    lines: Vec<String>,
 }
 
 impl LabelGizmo {
@@ -52,18 +62,40 @@ impl LabelGizmo {
                 canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
 
                 if self.wrap {
-                    let lines = word_wrap(text, &font, &paint, rect.width());
+                    // Inlined rather than a `&mut self` helper so the borrow
+                    // checker can see that only `wrap_cache` is written while
+                    // `text` still borrows `self.text`.
+                    let avail = rect.width();
+                    let stale = match &self.wrap_cache {
+                        Some(c) => c.text != *text || c.width != avail,
+                        None => true,
+                    };
+                    if stale {
+                        self.wrap_cache = Some(WrapCache {
+                            text: text.clone(),
+                            width: avail,
+                            lines: word_wrap(text, font, avail),
+                        });
+                    }
+                    let lines = &self.wrap_cache.as_ref().unwrap().lines;
                     let content_h = lines.len() as f32 * line_height;
                     let y0 = rect.top() - ascent + (rect.height() - content_h) * self.valign;
                     for (i, line) in lines.iter().enumerate() {
-                        let (line_w, _) = font.measure_str(line, Some(&paint));
-                        let x = rect.left() + (rect.width() - line_w) * self.halign;
-                        canvas.draw_str(line, Point::new(x, y0 + i as f32 * line_height), &font, &paint);
+                        let shaped = resources.shape_text(font, line);
+                        let x = rect.left() + (rect.width() - shaped.width) * self.halign;
+                        if let Some(blob) = &shaped.blob {
+                            canvas.draw_text_blob(
+                                blob,
+                                (x, y0 + i as f32 * line_height),
+                                &paint,
+                            );
+                        }
                     }
                 } else {
                     let content_h = line_height;
                     let baseline_y = rect.top() - ascent + (rect.height() - content_h) * self.valign;
-                    let (_, bounds) = font.measure_str(text, Some(&paint));
+                    let shaped = resources.shape_text(font, text);
+                    let bounds = shaped.bounds;
                     let overflowing = self.marquee && bounds.width() > rect.width();
                     let xoff = if overflowing {
                         if self.last_text_for_marquee.as_deref() != Some(text.as_str()) {
@@ -81,7 +113,13 @@ impl LabelGizmo {
                     } else {
                         (rect.width() - bounds.width()) * self.halign
                     };
-                    canvas.draw_str(text, Point::new(rect.left() + xoff, baseline_y), &font, &paint);
+                    if let Some(blob) = &shaped.blob {
+                        canvas.draw_text_blob(
+                            blob,
+                            (rect.left() + xoff, baseline_y),
+                            &paint,
+                        );
+                    }
                 }
 
                 canvas.restore();
@@ -100,6 +138,7 @@ impl LabelGizmo {
             marquee: false,
             marquee_start: None,
             last_text_for_marquee: None,
+            wrap_cache: None,
         }
     }
 
@@ -128,7 +167,7 @@ impl LabelGizmo {
     }
 }
 
-fn word_wrap(text: &str, font: &skia_safe::Font, paint: &Paint, max_width: f32) -> Vec<String> {
+fn word_wrap(text: &str, font: &skia_safe::Font, max_width: f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
@@ -137,7 +176,7 @@ fn word_wrap(text: &str, font: &skia_safe::Font, paint: &Paint, max_width: f32) 
         } else {
             format!("{} {}", current, word)
         };
-        let (w, _) = font.measure_str(&candidate, Some(paint));
+        let (w, _) = font.measure_str(&candidate, None);
         if w <= max_width || current.is_empty() {
             current = candidate;
         } else {

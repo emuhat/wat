@@ -129,6 +129,9 @@ pub struct Resources {
     /// still drive loads. The `Rc` is cheap to clone into closures; the
     /// cache itself is single-threaded (render is on one thread).
     pub svg_cache: std::rc::Rc<std::cell::RefCell<crate::helpers::svg_cache::SvgCache>>,
+    /// Shaped-text cache shared by every text-drawing gizmo. Interior-mutable
+    /// for the same reason as `svg_cache`: render sees `&Resources`.
+    pub text_cache: std::rc::Rc<std::cell::RefCell<crate::helpers::text_cache::TextCache>>,
 }
 
 impl Resources {
@@ -161,6 +164,17 @@ impl Resources {
 
     pub fn get_font_from_index(&self, index: usize) -> &skia_safe::Font {
         &self.fonts[index]
+    }
+
+    /// Measure + shape `text` in `font`, via the shared cache. Prefer this
+    /// over calling `measure_str` / `TextBlob::from_str` / `draw_str`
+    /// directly on the render path — those re-shape on every frame.
+    pub fn shape_text(
+        &self,
+        font: &skia_safe::Font,
+        text: &str,
+    ) -> std::rc::Rc<crate::helpers::text_cache::ShapedText> {
+        self.text_cache.borrow_mut().shape(font, text)
     }
 
     fn font_from_parsed(
@@ -245,6 +259,9 @@ impl Resources {
             pack_map: packs,
             svg_cache: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::helpers::svg_cache::SvgCache::new(),
+            )),
+            text_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::helpers::text_cache::TextCache::new(),
             )),
         }
     }

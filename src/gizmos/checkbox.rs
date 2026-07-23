@@ -153,14 +153,14 @@ impl CheckboxGizmo {
             text_paint.set_anti_alias(true);
             text_paint.set_color(self.text_color.resolve(&resources));
 
-            let (_text_width, bounds) = font_ref.measure_str(text, Some(&text_paint));
+            let shaped = resources.shape_text(font_ref, text);
             let x = bx + box_size + pad;
-            let y = rect.top() + (rect.height() + bounds.height()) / 2.0;
+            let y = rect.top() + (rect.height() + shaped.bounds.height()) / 2.0;
 
-            if let Some(blob) = skia_safe::TextBlob::from_str(text, font_ref) {
+            if let Some(blob) = &shaped.blob {
                 canvas.save();
                 canvas.clip_rect(rect, skia_safe::ClipOp::Intersect, true);
-                canvas.draw_text_blob(&blob, (x, y), &text_paint);
+                canvas.draw_text_blob(blob, (x, y), &text_paint);
                 canvas.restore();
             }
         }

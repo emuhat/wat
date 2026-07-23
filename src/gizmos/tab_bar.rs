@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use skia_safe::{Canvas, Paint, RRect, Rect, TextBlob};
+use skia_safe::{Canvas, Paint, RRect, Rect};
 
 pub struct TabBarGizmo {
     pub tabs: Vec<String>,
@@ -63,13 +63,13 @@ impl TabBarGizmo {
             text_paint.set_anti_alias(true);
             text_paint.set_color(self.text_color.resolve(resources));
 
-            let (text_width, bounds) = font.measure_str(label, Some(&text_paint));
-            let x = tx + (tab_width - text_width) / 2.0;
-            let text_height = bounds.height();
+            let shaped = resources.shape_text(&font, label);
+            let x = tx + (tab_width - shaped.width) / 2.0;
+            let text_height = shaped.bounds.height();
             let y = rect.top() + (rect.height() + text_height) / 2.0;
 
-            if let Some(blob) = TextBlob::from_str(label, &font) {
-                canvas.draw_text_blob(&blob, (x, y), &text_paint);
+            if let Some(blob) = &shaped.blob {
+                canvas.draw_text_blob(blob, (x, y), &text_paint);
             }
         }
     }
