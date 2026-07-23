@@ -1,5 +1,4 @@
 use crate::base::Resources;
-use anyhow::anyhow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -122,7 +121,19 @@ impl Gizmo {
             return false;
         }
 
-        let self_animating = match self {
+        if self.is_animating_self() {
+            return true;
+        }
+
+        nodevec[myid]
+            .child_indices
+            .iter()
+            .any(|ci| nodevec[*ci].gizmo_node.is_animating(nodevec, *ci))
+    }
+
+    /// Whether this gizmo itself is animating, ignoring its children.
+    fn is_animating_self(&self) -> bool {
+        match self {
             Gizmo::Button(rc) => rc.borrow().is_animating(),
             Gizmo::Checkbox(rc) => rc.borrow().is_animating(),
             Gizmo::Frame(rc) | Gizmo::Row(rc) | Gizmo::Column(rc) => rc.borrow().is_animating(),
@@ -142,15 +153,31 @@ impl Gizmo {
             | Gizmo::Rect(_)
             | Gizmo::SimpleText(_)
             | Gizmo::TabBar(_) => false,
-        };
-        if self_animating {
-            return true;
         }
+    }
 
+    /// Like `is_animating`, but names the first gizmo found still animating.
+    ///
+    /// Diagnostic twin of `is_animating` — "the UI never goes idle" is
+    /// otherwise a very hard thing to chase, since everything looks correct.
+    /// Kept next to `is_animating` so the two stay in step.
+    pub fn animating_reason(&self, nodevec: &Vec<WatNode>, myid: usize) -> Option<String> {
+        if nodevec[myid].hidden.get() {
+            return None;
+        }
+        if self.is_animating_self() {
+            let node = &nodevec[myid];
+            return Some(format!(
+                "{} #{} (id={})",
+                self.type_str(),
+                myid,
+                node.id.as_deref().unwrap_or("<none>")
+            ));
+        }
         nodevec[myid]
             .child_indices
             .iter()
-            .any(|ci| nodevec[*ci].gizmo_node.is_animating(nodevec, *ci))
+            .find_map(|ci| nodevec[*ci].gizmo_node.animating_reason(nodevec, *ci))
     }
 
     /// Roll back a grab without firing its click / decision. Distinct from
@@ -353,91 +380,14 @@ impl Gizmo {
         gizmo_node
     }
 
-    pub fn as_custom_draw(&self) -> std::result::Result<Rc<RefCell<CustomDrawGizmo>>, anyhow::Error> {
-        if let Gizmo::CustomDraw(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::CustomDraw!"))
-        }
-    }
 
-    pub fn as_list(&self) -> std::result::Result<Rc<RefCell<ListGizmo>>, anyhow::Error> {
-        if let Gizmo::List(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::List!"))
-        }
-    }
 
-    pub fn as_grid(&self) -> std::result::Result<Rc<RefCell<GridGizmo>>, anyhow::Error> {
-        if let Gizmo::Grid(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Grid!"))
-        }
-    }
 
-    pub fn as_button(&self) -> std::result::Result<Rc<RefCell<ButtonGizmo>>, anyhow::Error> {
-        if let Gizmo::Button(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Button!"))
-        }
-    }
 
-    pub fn as_checkbox(&self) -> std::result::Result<Rc<RefCell<CheckboxGizmo>>, anyhow::Error> {
-        if let Gizmo::Checkbox(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Checkbox!"))
-        }
-    }
 
-    pub fn as_slider(&self) -> std::result::Result<Rc<RefCell<SliderGizmo>>, anyhow::Error> {
-        if let Gizmo::Slider(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Slider!"))
-        }
-    }
 
-    pub fn as_label(&self) -> std::result::Result<Rc<RefCell<LabelGizmo>>, anyhow::Error> {
-        if let Gizmo::Label(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Label!"))
-        }
-    }
 
-    pub fn as_icon(&self) -> std::result::Result<Rc<RefCell<IconGizmo>>, anyhow::Error> {
-        if let Gizmo::Icon(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Icon!"))
-        }
-    }
 
-    pub fn as_image(&self) -> std::result::Result<Rc<RefCell<ImageGizmo>>, anyhow::Error> {
-        if let Gizmo::Image(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Image!"))
-        }
-    }
 
-    pub fn as_frame(&self) -> std::result::Result<Rc<RefCell<FrameGizmo>>, anyhow::Error> {
-        if let Gizmo::Frame(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Frame!"))
-        }
-    }
 
-    pub fn as_switcher(&self) -> std::result::Result<Rc<RefCell<SwitcherGizmo>>, anyhow::Error> {
-        if let Gizmo::Switcher(rc) = self {
-            Ok(rc.clone())
-        } else {
-            Err(anyhow!("Not a Gizmo::Switcher!"))
-        }
-    }
 }

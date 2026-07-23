@@ -105,6 +105,24 @@ impl WatContainer {
         root.gizmo_node.is_animating(&self.bundle.nodevec, 0)
     }
 
+    /// Why `needs_redraw` is returning true, for diagnostics. `None` when it
+    /// would return false.
+    pub fn redraw_reason(&self) -> Option<String> {
+        if self.bundle.damage_pending() {
+            return Some(match self.bundle.damage_origin() {
+                Some(loc) => format!("damage requested at {loc}"),
+                None => "damage requested".to_string(),
+            });
+        }
+        if self.bundle.resources.svg_cache.borrow().has_pending() {
+            return Some("svg load in flight".to_string());
+        }
+        let root = &self.bundle.nodevec[0];
+        root.gizmo_node
+            .animating_reason(&self.bundle.nodevec, 0)
+            .map(|w| format!("animating: {w}"))
+    }
+
     /// Ask for one more frame. See `WatBundle::request_redraw`.
     pub fn request_redraw(&self) {
         self.bundle.request_redraw();
