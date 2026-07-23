@@ -28,6 +28,20 @@ const LEVEL_TRANSITION_TIME: f32 = 0.25;
 /// when measuring text so labels don't run under the chevron.
 pub const DISCLOSURE_ZONE_WIDTH: f32 = 72.0;
 
+/// Width reserved on the right edge for the A–Z fast-scroll rail, when the
+/// current level's data source exposes sections. The list body (rows, and the
+/// disclosure zone which also lives on the right) is inset by this much, so the
+/// rail never overlaps row content or steals chevron taps.
+pub const RAIL_WIDTH: f32 = 26.0;
+
+/// Below this many sections a rail isn't worth the screen space (and a
+/// one-section list like a book's "Chapters" divider shouldn't sprout one).
+const RAIL_MIN_SECTIONS: usize = 3;
+
+/// Cap on the rail's letter size, so a short list with few sections doesn't
+/// render absurdly large letters in its tall slots.
+const RAIL_LABEL_MAX_PX: f32 = 15.0;
+
 // Diagnostic [list] render timing, gated behind `render_debug_enabled()`
 // (WAT_SCROLL_DEBUG / neptune --stats). Rate-limited to ~2/sec so the log stays
 // readable while still reflecting live frame costs.
@@ -64,6 +78,16 @@ pub trait ListDataTrait {
     }
     fn is_selectable(&self, _index: usize) -> bool {
         true
+    }
+    /// Section markers for the fast-scroll rail: `(item_index, short_label)`
+    /// for each section-header row, in list order.
+    ///
+    /// This is the rail's **opt-in**: returning a non-empty vec (of at least
+    /// `RAIL_MIN_SECTIONS` entries) gives this list an A–Z rail on its right
+    /// edge. Data sources without sections return the default and are
+    /// completely unaffected.
+    fn sections(&self) -> Vec<(usize, String)> {
+        Vec::new()
     }
     /// Whether this item has a separate disclosure tap zone on the right side.
     /// When true, tapping the right `DISCLOSURE_ZONE_WIDTH` strip calls
@@ -170,6 +194,13 @@ pub struct ListGizmo {
     pub selected_color: WatColor,
     scroll: ScrollController,
     header: Option<HeaderInfo>,
+    /// True while a touch is scrubbing the fast-scroll rail. A rail grab is a
+    /// separate input channel from the normal press/scroll FSM: it positions
+    /// the list absolutely and never selects an item.
+    rail_grab: bool,
+    /// Label of the section the rail is currently parked on. Read by the host
+    /// (via `active_section_label`) to drive the drag callout.
+    rail_label: Option<String>,
     stack: Vec<StackEntry>,
     back_button: Option<ButtonStuff>,
     home_button: Option<ButtonStuff>,
@@ -246,6 +277,133 @@ impl ListGizmo {
         match first {
             Some((i, y)) => (i, last_plus_one, y),
             None => (0, 0, 0.0), // nothing visible
+        }
+    }
+
+    /// Section markers for the level currently on top of the stack.
+    fn cur_sections(&self) -> Vec<(usize, String)> {
+        match self.stack.last() {
+            Some(e) => e.dsh.data_source.sections(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the current level shows a fast-scroll rail.
+    fn has_rail(&self) -> bool {
+        self.cur_sections().len() >= RAIL_MIN_SECTIONS
+    }
+
+    /// Horizontal space reserved on the right for the rail (0 when absent).
+    /// The list body is narrowed by this so rows and the rail never overlap.
+    fn rail_width(&self) -> f32 {
+        if self.has_rail() {
+            RAIL_WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    /// Content-space y of the top of item `index` (y=0 is the top of item 0).
+    fn content_y_of_index(ds: &dyn ListDataTrait, index: usize) -> f32 {
+        (0..index.min(ds.len())).map(|i| ds.item_height(i)).sum()
+    }
+
+    /// Handle a touch at list-local `local_y` on the fast-scroll rail: pick the
+    /// section under the finger, snap the list so that section's header sits at
+    /// the top of the body, and record its label for the callout.
+    ///
+    /// Sections are distributed *evenly* along the rail (not proportionally to
+    /// how many items each holds) — the same convention the rendered letters
+    /// use, so what you touch is what you get.
+    fn rail_scrub(&mut self, nodevec: &Vec<WatNode>, myid: usize, local_y: f32) {
+        let sections = self.cur_sections();
+        if sections.is_empty() || self.stack.is_empty() {
+            return;
+        }
+
+        let header_height = self.effective_header_height();
+        let body_h = (nodevec[myid].rect.height() - header_height).max(1.0);
+        let frac = ((local_y - header_height) / body_h).clamp(0.0, 1.0);
+        let n = sections.len();
+        // `frac == 1.0` would index one past the end — clamp to the last slot.
+        let sec = ((frac * n as f32) as usize).min(n - 1);
+        let (item_index, label) = &sections[sec];
+
+        let (view_height, content_height) = self.view_and_content_height(nodevec, myid);
+        let target = Self::content_y_of_index(
+            self.stack.last().unwrap().dsh.data_source.as_ref(),
+            *item_index,
+        );
+
+        // Copy the offset out, let the controller clamp it, then write it back —
+        // `apply_scroll_offset` needs &mut self.scroll and &mut the offset, which
+        // would otherwise be two borrows of `self`.
+        let mut offset = self.stack.last().unwrap().scroll_offset;
+        self.scroll
+            .apply_scroll_offset(-target, view_height, content_height, &mut offset);
+        self.stack.last_mut().unwrap().scroll_offset = offset;
+
+        self.rail_label = Some(label.clone());
+    }
+
+    /// Draw the A–Z rail: section labels evenly spaced down the right edge,
+    /// with the one currently under the finger highlighted.
+    fn render_rail(
+        &self,
+        full_rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+        sections: &[(usize, String)],
+    ) {
+        if sections.len() < RAIL_MIN_SECTIONS {
+            return;
+        }
+        let base_font = match self.primary_font_index {
+            Some(i) => resources.get_font_from_index(i),
+            None => return,
+        };
+
+        let header_height = self.effective_header_height();
+        let body_top = full_rect.y() + header_height;
+        let body_h = full_rect.height() - header_height;
+        let n = sections.len();
+        let slot = body_h / n as f32;
+        let cx = full_rect.right() - RAIL_WIDTH * 0.5;
+
+        let size = (slot * 0.72).clamp(7.0, RAIL_LABEL_MAX_PX);
+        let font = skia_safe::Font::from_typeface(base_font.typeface(), size);
+        let metrics = font.metrics().1;
+        let line_h = metrics.descent - metrics.ascent + metrics.leading;
+
+        let base = self.item_header_text_color.resolve(resources);
+        let active_color = self.selected_color.resolve(resources);
+
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+
+        for (i, (_, label)) in sections.iter().enumerate() {
+            let active =
+                self.rail_grab && self.rail_label.as_deref() == Some(label.as_str());
+            paint.set_color(if active {
+                active_color
+            } else {
+                // Muted: the rail is an affordance, not content.
+                Color::from_argb(150, base.r(), base.g(), base.b())
+            });
+            let (w, _) = font.measure_str(label, Some(&paint));
+            let y = body_top + slot * i as f32 + (slot - line_h) * 0.5 - metrics.ascent;
+            canvas.draw_str(label, Point::new(cx - w * 0.5, y), &font, &paint);
+        }
+    }
+
+    /// The section label the rail is parked on, while it's being scrubbed.
+    /// `None` when the rail isn't in use — the host shows its drag callout
+    /// exactly when this is `Some`.
+    pub fn active_section_label(&self) -> Option<String> {
+        if self.rail_grab {
+            self.rail_label.clone()
+        } else {
+            None
         }
     }
 
@@ -511,18 +669,36 @@ impl ListGizmo {
         let header_height = self.effective_header_height();
         let current_has_header = header_height > 0.0;
 
-        let list_rect = Rect::from_xywh(
+        // Scanned once per frame and reused for both the body inset and the
+        // rail draw — `cur_sections` walks every item, so don't call it twice.
+        let sections = self.cur_sections();
+        let rail_w = if sections.len() >= RAIL_MIN_SECTIONS {
+            RAIL_WIDTH
+        } else {
+            0.0
+        };
+
+        // Body area. When a fast-scroll rail is present the rows are inset by
+        // its width (the rail shares the right edge with the disclosure zone),
+        // but the background still fills edge-to-edge so the rail sits on it.
+        let body_rect = Rect::from_xywh(
             full_rect.x(),
             full_rect.y() + header_height,
             full_rect.width(),
             full_rect.height() - header_height,
+        );
+        let list_rect = Rect::from_xywh(
+            body_rect.x(),
+            body_rect.y(),
+            body_rect.width() - rail_w,
+            body_rect.height(),
         );
 
         // Fill the list's content area with the configured background
         // color (defaults to white — see `apply_props`).
         let mut debug_paint = Paint::default();
         debug_paint.set_color(self.background_color.resolve(&resources));
-        canvas.draw_rect(list_rect, &debug_paint);
+        canvas.draw_rect(body_rect, &debug_paint);
 
         let header_rect = Rect::from_xywh(
             full_rect.x(),
@@ -610,6 +786,12 @@ impl ListGizmo {
                 }
             }
         };
+
+        // Rail last so it sits above the rows. Only at rest — mid-transition
+        // the two levels have different sections and a rail would be ambiguous.
+        if matches!(self.level_transition, LevelTransitionState::NotTransitioning) {
+            self.render_rail(full_rect, canvas, resources, &sections);
+        }
     }
 
     pub fn render(
@@ -736,6 +918,8 @@ impl ListGizmo {
             scroll: ScrollController::new(),
             stack: Vec::with_capacity(5),
             header: None,
+            rail_grab: false,
+            rail_label: None,
             back_button: None,
             home_button: None,
             level_transition: LevelTransitionState::NotTransitioning,
@@ -916,6 +1100,8 @@ impl ListGizmo {
 
     pub fn set_data_source(&mut self, dsh: DataSourceAndHandler) {
         self.scroll.reset();
+        self.rail_grab = false;
+        self.rail_label = None;
         self.stack = vec![StackEntry {
             scroll_offset: 0.0,
             dsh: dsh,
@@ -1004,6 +1190,14 @@ impl ListGizmo {
     }
 
     pub fn ungrab_internal(&mut self) {
+        // A rail grab never entered the selection FSM, so there's nothing to
+        // release — just drop the rail state (which hides the callout).
+        if self.rail_grab {
+            self.rail_grab = false;
+            self.rail_label = None;
+            return;
+        }
+
         let fired = self.long_press_fired;
         self.pressed_item = None;
         self.press_start = None;
@@ -1053,6 +1247,8 @@ impl ListGizmo {
             return;
         }
         self.scroll.reset();
+        self.rail_grab = false;
+        self.rail_label = None;
         self.level_transition =
             LevelTransitionState::TransitioningOut(Transition::new(false, LEVEL_TRANSITION_TIME));
     }
@@ -1062,6 +1258,8 @@ impl ListGizmo {
             return;
         }
         self.scroll.reset();
+        self.rail_grab = false;
+        self.rail_label = None;
         // Collapse intermediate levels so the transition goes directly from the
         // current level to root, rather than stepping through each one.
         if self.stack.len() > 2 {
@@ -1112,6 +1310,21 @@ impl ListGizmo {
             return None;
         }
 
+        // The fast-scroll rail owns the right edge and takes precedence over row
+        // hits — it overlays the same x-range the disclosure zone would use.
+        // A rail grab bypasses the selection FSM entirely (see `rail_scrub`).
+        let rail_width = self.rail_width();
+        if rail_width > 0.0 && in_pt.x >= nodevec[myid].rect.width() - rail_width {
+            self.rail_grab = true;
+            // Belt-and-braces: `update` fires the long-press handler off these,
+            // and a rail scrub easily outlasts the 0.5s threshold. Clearing them
+            // here means a rail drag can never masquerade as a held row.
+            self.pressed_item = None;
+            self.press_start = None;
+            self.rail_scrub(nodevec, myid, in_pt.y);
+            return Some(myid);
+        }
+
         let cur_scroll_offset = self.cur_scroll_offset();
         let data_source = self.stack.last().unwrap().dsh.data_source.clone();
 
@@ -1119,8 +1332,11 @@ impl ListGizmo {
         // whitespace past the last item, or on a non-selectable item, means
         // `hit = None` and the controller decides what to do.
         let item_at = Self::item_at_y(data_source.as_ref(), pt.y - cur_scroll_offset);
-        let in_disclosure_zone =
-            nodevec[myid].rect.right() - in_pt.x < DISCLOSURE_ZONE_WIDTH;
+        // Measured in list-local space against the body's right edge (which the
+        // rail insets), so the hit zone lines up with the chevron `render_item`
+        // actually draws at `row_rect.right() - DISCLOSURE_ZONE_WIDTH`.
+        let body_right = nodevec[myid].rect.width() - rail_width;
+        let in_disclosure_zone = body_right - in_pt.x < DISCLOSURE_ZONE_WIDTH;
 
         let hit = match item_at {
             Some(idx) if data_source.is_selectable(idx) => {
@@ -1156,6 +1372,13 @@ impl ListGizmo {
         if Self::move_grabbed_header_button(&mut self.home_button, header_pt) { return; }
 
         if self.stack.is_empty() {
+            return;
+        }
+
+        // Rail scrub: keep re-picking the section under the finger. Never falls
+        // through to grab-scroll, so sliding the rail can't also fling the list.
+        if self.rail_grab {
+            self.rail_scrub(nodevec, myid, in_pt.y);
             return;
         }
 
