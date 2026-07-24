@@ -28,7 +28,7 @@ pub fn default_bold_font(size: f32) -> skia_safe::Font {
     skia_safe::Font::from_typeface(default_bold_typeface(), size)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum PropType {
     Empty,
     Value(String), // some random value that we'll call a string for now
@@ -135,6 +135,15 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// Adopt another `Resources`' decoded-asset caches (SVG pictures, shaped
+    /// text). A hot reload builds a fresh `Resources` from the edited Lua;
+    /// carrying these `Rc<RefCell<..>>` caches over means icons and glyphs
+    /// don't cold-start on the first post-reload frame.
+    pub fn adopt_caches(&mut self, other: &Resources) {
+        self.svg_cache = other.svg_cache.clone();
+        self.text_cache = other.text_cache.clone();
+    }
+
     pub fn index_from_font_key(&self, key: Option<String>) -> Option<usize> {
         if !key.is_some() {
             return None;
@@ -212,29 +221,25 @@ impl Resources {
         // pack stuff
         let mut packs = HashMap::<String, HashMap<String, PropType>>::new();
 
-        for config in configs {
-            // handle the font config item
-            if let ConfigItem::Font(ref font_config_item) = *config {
-                if let Some((id_str, font)) = Self::font_from_parsed(&font_mgr, font_config_item) {
-                    let key = fonts.len();
-                    let result = font_name_map.insert(id_str.clone(), key);
-                    if result.is_some() {
-                        panic!("Duplicate font key {}", id_str);
-                    }
+        // Collect fonts/colors first, then assign indices in a *deterministic*
+        // (name-sorted) order. The configs arrive in Lua `pairs()` order, which
+        // is unspecified and varies run to run — so without this sort a given
+        // name would land on a different index every parse. That's fatal for
+        // hot reload: cached font indices (host-side) and gizmos' baked color
+        // indices are only stable across a reload if `name → index` is stable.
+        let mut font_pairs: Vec<(String, Font)> = Vec::new();
+        let mut color_pairs: Vec<(String, skia_safe::Color)> = Vec::new();
 
-                    fonts.push(font);
+        for config in configs {
+            if let ConfigItem::Font(ref font_config_item) = *config {
+                if let Some(pair) = Self::font_from_parsed(&font_mgr, font_config_item) {
+                    font_pairs.push(pair);
                 }
             }
 
-            // handle the color config item
             if let ConfigItem::Colors(ref colors_config_item) = *config {
                 for (id_str, color) in &colors_config_item.color_map {
-                    let key = colors.len();
-                    let result = color_name_map.insert(id_str.clone(), key);
-                    if result.is_some() {
-                        panic!("Duplicate color key {}", id_str);
-                    }
-                    colors.push(*color);
+                    color_pairs.push((id_str.clone(), *color));
                 }
             }
 
@@ -249,6 +254,22 @@ impl Resources {
                 props.remove("id");
                 packs.insert(id.unwrap(), props);
             }
+        }
+
+        font_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id_str, font) in font_pairs {
+            if font_name_map.insert(id_str.clone(), fonts.len()).is_some() {
+                panic!("Duplicate font key {}", id_str);
+            }
+            fonts.push(font);
+        }
+
+        color_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id_str, color) in color_pairs {
+            if color_name_map.insert(id_str.clone(), colors.len()).is_some() {
+                panic!("Duplicate color key {}", id_str);
+            }
+            colors.push(color);
         }
 
         Self {

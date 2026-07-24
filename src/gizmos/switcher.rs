@@ -17,6 +17,11 @@ struct ActiveSwitch {
 pub struct SwitcherGizmo {
     pub draw_index: usize,
     active_switch: Option<ActiveSwitch>,
+    /// `draw_index` is runtime state the host owns (which page is showing),
+    /// not a value the layout re-asserts on every reconcile. We read the Lua
+    /// `draw_index` once, at first build; later `apply_props` calls (hot
+    /// reload) leave the live index alone so the active page survives an edit.
+    initialized: bool,
 }
 
 impl SwitcherGizmo {
@@ -123,6 +128,7 @@ impl SwitcherGizmo {
         Self {
             draw_index: 0,
             active_switch: None,
+            initialized: false,
         }
     }
 
@@ -135,7 +141,12 @@ impl SwitcherGizmo {
         props: &HashMap<String, PropType>,
         _resources: &crate::base::Resources,
     ) {
-        self.draw_index = get_usize_prop(props, "draw_index").unwrap_or(0);
+        // Only honor the Lua `draw_index` on first build. On reload the host's
+        // current page wins — see the `initialized` field.
+        if !self.initialized {
+            self.draw_index = get_usize_prop(props, "draw_index").unwrap_or(0);
+            self.initialized = true;
+        }
     }
 
     pub fn from_parsed(

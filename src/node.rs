@@ -83,6 +83,11 @@ pub struct WatNode {
     /// changing the visual rect. Useful for small buttons that need a larger
     /// touch target. Defaults to 0.
     pub hit_margin: f32,
+    /// The (pack-merged) Lua props this node was built from. Kept so a hot
+    /// reload can tell whether a node's *source* actually changed: if the new
+    /// props equal these, the node is left entirely alone (gizmo runtime state
+    /// and `hidden` preserved) instead of being reset to Lua defaults.
+    pub lua_props: HashMap<String, PropType>,
 }
 
 impl WatNode {
@@ -141,6 +146,7 @@ impl WatNode {
             hidden: Cell::new(parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false)),
             passive: parse_helpers::get_bool_prop(props, "passive").unwrap_or(false),
             hit_margin: parse_helpers::get_f32_prop(props, "hit_margin").unwrap_or(0.0),
+            lua_props: props.clone(),
         }
     }
 

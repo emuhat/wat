@@ -262,7 +262,7 @@ fn reconcile_node(
     parent_index: Option<usize>,
     id_path_stack: &mut Vec<String>,
     new_nodevec: &mut Vec<WatNode>,
-    old_nodevec: &mut [WatNode],
+    old_nodevec: &[WatNode],
     old_path_index: &mut HashMap<String, Vec<usize>>,
     resources: &Resources,
 ) -> Option<usize> {
@@ -296,27 +296,45 @@ fn reconcile_node(
         }
     });
 
-    // Try to reuse an old gizmo by scoped path (type must match).
-    let reused_gizmo: Option<Gizmo> = scoped_path.as_ref().and_then(|path| {
-        let old_indices = old_path_index.get_mut(path)?;
-        while let Some(old_idx) = old_indices.pop() {
-            if old_nodevec[old_idx].gizmo_node.type_str() == typ {
-                // Steal the Gizmo out of the old slot; leave a Dummy behind.
-                let stolen = std::mem::replace(
-                    &mut old_nodevec[old_idx].gizmo_node,
-                    Gizmo::Dummy(std::rc::Rc::new(std::cell::RefCell::new(
-                        crate::gizmos::dummy::DummyGizmo {},
-                    ))),
-                );
-                stolen.apply_props(&props_map, resources);
-                return Some(stolen);
+    // Try to reuse an old gizmo by scoped path (type must match). Clone the
+    // Gizmo handle (an `Rc` bump — the new node shares the one live cell)
+    // rather than stealing it: non-destructive, so a caller that decides the
+    // reload was structural can drop the new tree and keep running on the
+    // untouched old one. `pop` consumes the match, so duplicate sibling ids
+    // are still handed out one at a time.
+    let mut matched_old_idx: Option<usize> = None;
+    if let Some(path) = &scoped_path {
+        if let Some(old_indices) = old_path_index.get_mut(path) {
+            while let Some(old_idx) = old_indices.pop() {
+                if old_nodevec[old_idx].gizmo_node.type_str() == typ {
+                    matched_old_idx = Some(old_idx);
+                    break;
+                }
             }
         }
-        None
-    });
+    }
 
-    let gizmo_node =
-        reused_gizmo.unwrap_or_else(|| Gizmo::make_gizmo(&typ, &props_map, resources));
+    // Decide how much of a reused node to refresh. The WatNode itself (rect,
+    // background, flex, `hidden`) is always rebuilt from the new Lua below, so
+    // a reposition/resize lands. `apply_props` — which resets the gizmo's own
+    // styling *and content* (a label's text, a button's icon) to Lua values —
+    // is the destructive part, so we only run it when a *gizmo* prop actually
+    // changed. A pure geometry edit (moving a label) leaves the gizmo, and thus
+    // its runtime-set text, completely untouched.
+    let gizmo_props_changed = matched_old_idx
+        .map(|i| gizmo_props_differ(&old_nodevec[i].lua_props, &props_map))
+        .unwrap_or(true);
+
+    let gizmo_node = match matched_old_idx {
+        Some(old_idx) => {
+            let reused = old_nodevec[old_idx].gizmo_node.clone();
+            if gizmo_props_changed {
+                reused.apply_props(&props_map, resources);
+            }
+            reused
+        }
+        None => Gizmo::make_gizmo(&typ, &props_map, resources),
+    };
 
     // Build the WatNode (same as build_node).
     let new_index = new_nodevec.len();
@@ -337,6 +355,17 @@ fn reconcile_node(
         ),
         _ => WatNode::from_parsed(&props_map, gizmo_node, parent_index, resources),
     };
+
+    // `hidden` is host-driven runtime state (show/hide), not a value the layout
+    // re-asserts each frame — so carry the live value over UNLESS the Lua
+    // `hidden` was itself edited. Keyed off the `hidden` prop alone so it's
+    // independent of geometry/styling edits: moving a shown-at-runtime node
+    // doesn't re-hide it.
+    if let Some(old_idx) = matched_old_idx {
+        if old_nodevec[old_idx].lua_props.get("hidden") == props_map.get("hidden") {
+            new_node.hidden.set(old_nodevec[old_idx].hidden.get());
+        }
+    }
 
     if let Ok(payload_val) = tbl.get::<LuaValue>("payload") {
         if !matches!(payload_val, LuaValue::Nil) {
@@ -374,6 +403,28 @@ fn reconcile_node(
 
     new_nodevec[new_index].child_indices = child_indices;
     Some(new_index)
+}
+
+/// Props that only affect a node's geometry/layout (its `WatNode`), never the
+/// gizmo's own styling or content. A reload rebuilds the `WatNode` from scratch
+/// regardless, so a change confined to these keys needs no `apply_props` — which
+/// is what lets a pure reposition/resize preserve a gizmo's runtime state.
+const GEOMETRY_KEYS: &[&str] = &[
+    "rect", "width", "height", "min_width", "min_height",
+    "flex", "padding", "padding_x", "padding_y", "gap",
+];
+
+/// Whether any *gizmo-relevant* prop differs between two builds of a node —
+/// i.e. ignoring the geometry keys above. Drives whether a reused gizmo needs
+/// its `apply_props` re-run on reload.
+fn gizmo_props_differ(
+    old: &HashMap<String, PropType>,
+    new: &HashMap<String, PropType>,
+) -> bool {
+    old.keys()
+        .chain(new.keys())
+        .filter(|k| !GEOMETRY_KEYS.contains(&k.as_str()))
+        .any(|k| old.get(k) != new.get(k))
 }
 
 /// Recursively build the node tree from a Lua gizmo table.
@@ -637,6 +688,99 @@ pub fn parse(path: &str) -> Result<WatBundle, anyhow::Error> {
     bundle_from_lua_result(&result)
 }
 
+/// Outcome of [`reload_in_place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    /// The edited tree is structurally identical to the live one, so every
+    /// gizmo was reused and only props/rects/colors changed. Node indices are
+    /// unchanged and all host-held handles remain valid — nothing to rebuild.
+    InPlace,
+    /// The tree's *shape* changed (a node was added, removed, retyped, or
+    /// reparented), so indices would shift. The live bundle was left
+    /// **untouched**; the caller should fall back to a full rebuild.
+    StructureChanged,
+}
+
+/// Two trees are structurally identical when they have the same node count and,
+/// index for index, the same gizmo type, id, parent, and children. That is
+/// exactly the condition under which cached node indices — and everything a
+/// host keys off them (handles, callbacks, page indices) — stay valid.
+fn structural_match(old: &[WatNode], new: &[WatNode]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(o, n)| {
+            o.gizmo_node.type_str() == n.gizmo_node.type_str()
+                && o.id == n.id
+                && o.parent_index == n.parent_index
+                && o.child_indices == n.child_indices
+        })
+}
+
+/// Hot-reload for the retained-tree host: re-evaluate `path` and, **iff** the
+/// new tree is structurally identical to the one in `bundle`, swap the fresh
+/// props / rects / resources into `bundle` *in place* — reusing every gizmo
+/// `Rc`, so runtime state (slider positions, the active page, in-flight image
+/// loads) and every `Tracked` handle a host already holds keep working.
+///
+/// Reconciliation here is non-destructive (gizmos are cloned, not stolen), so
+/// on any structural difference the live `bundle` is left exactly as it was and
+/// [`ReloadOutcome::StructureChanged`] is returned — the caller then does the
+/// normal full rebuild. A fresh VM is spun up per call; for a dev-only reload
+/// that cost is irrelevant and it keeps this independent of `LuaEngine`.
+pub fn reload_in_place(bundle: &WatBundle, path: &str) -> Result<ReloadOutcome, anyhow::Error> {
+    let lua = Lua::new();
+    setup_lua(&lua, path)?;
+    let source = std::fs::read_to_string(path)?;
+    let result: LuaValue = lua.load(&source).set_name(path).eval().map_err(lua_err)?;
+
+    let root_tbl = match &result {
+        LuaValue::Table(t) => t,
+        _ => return Err(anyhow::anyhow!("Lua file must return a table")),
+    };
+    let typ: String = root_tbl.get::<String>("_type").unwrap_or_default();
+    let (mut resources, root_value) = if typ == "wat" {
+        let resources = build_resources(root_tbl)
+            .map_err(|e| anyhow::anyhow!("Failed to build resources: {e}"))?;
+        let children = collect_children(root_tbl);
+        if children.is_empty() {
+            return Err(anyhow::anyhow!("wat root has no child gizmos"));
+        }
+        (resources, children.into_iter().next().unwrap())
+    } else {
+        (Resources::from_parsed(vec![]), result.clone())
+    };
+
+    // Build the candidate tree by reconciling against the live one. Cloning
+    // (not stealing) gizmos keeps the live tree intact until we commit.
+    let new_nodevec = {
+        let inner = bundle.read();
+        let old = &inner.nodevec;
+        let mut old_index = build_path_index(old);
+        let mut new_nodevec = Vec::with_capacity(old.len());
+        let mut id_path_stack: Vec<String> = Vec::new();
+        reconcile_node(
+            &root_value,
+            None,
+            &mut id_path_stack,
+            &mut new_nodevec,
+            old,
+            &mut old_index,
+            &resources,
+        )
+        .ok_or_else(|| anyhow::anyhow!("Failed to build root gizmo node"))?;
+        crate::layout::compute_layout(&mut new_nodevec);
+
+        if !structural_match(old, &new_nodevec) {
+            return Ok(ReloadOutcome::StructureChanged);
+        }
+        // Keep decoded SVGs / shaped text hot across the swap.
+        resources.adopt_caches(&inner.resources);
+        new_nodevec
+    };
+
+    bundle.swap_contents(new_nodevec, resources);
+    Ok(ReloadOutcome::InPlace)
+}
+
 /// Persistent Lua engine for reactive/data-driven mode.
 /// Keeps the VM alive so scripts can be re-executed with new data. Holds the
 /// current `WatBundle` across re-evaluations; each `execute()` reconciles the
@@ -726,10 +870,10 @@ impl LuaEngine {
         // Cannibalize the old bundle's nodevec: `reconcile_node` will steal
         // gizmos out of it via `mem::replace` for id-matched reuse. Unused
         // leftovers are dropped when `old_nodevec` falls out of scope.
-        let mut old_nodevec: Vec<WatNode> = self
+        let old_nodevec: Vec<WatNode> = self
             .current
             .take()
-            .map(|b| b.nodevec)
+            .map(|b| b.into_parts().0)
             .unwrap_or_default();
         let mut old_path_index = build_path_index(&old_nodevec);
 
@@ -740,7 +884,7 @@ impl LuaEngine {
             None,
             &mut id_path_stack,
             &mut new_nodevec,
-            &mut old_nodevec,
+            &old_nodevec,
             &mut old_path_index,
             &resources,
         )
@@ -771,10 +915,11 @@ impl LuaEngine {
     /// Cheap — no Lua calls, no reconciliation. Run this every frame.
     pub fn tick(&self) {
         if let Some(bundle) = &self.current {
-            if !bundle.nodevec.is_empty() {
-                bundle.nodevec[0]
+            let inner = bundle.read();
+            if !inner.nodevec.is_empty() {
+                inner.nodevec[0]
                     .gizmo_node
-                    .update(&bundle.nodevec, 0);
+                    .update(&inner.nodevec, 0);
             }
         }
     }
@@ -786,34 +931,43 @@ impl LuaEngine {
     /// coordinate space. Returns true if a grab target was found.
     pub fn start_grab(&mut self, point: skia_safe::Point) -> bool {
         self.grab_path.clear();
-        let bundle = match &self.current {
-            Some(b) => b,
-            None => return false,
-        };
-        if bundle.nodevec.is_empty() {
-            return false;
-        }
+        // Compute the full grab path under a bundle borrow, then drop the
+        // borrow before touching `self.grab_path` (both live on `self`).
+        let path = {
+            let bundle = match &self.current {
+                Some(b) => b,
+                None => return false,
+            };
+            let inner = bundle.read();
+            if inner.nodevec.is_empty() {
+                return false;
+            }
 
-        // Root's find_grab recurses into children via the enum dispatch.
-        let grabbed_id = bundle.nodevec[0]
-            .gizmo_node
-            .find_grab(&bundle.nodevec, 0, point);
+            // Root's find_grab recurses into children via the enum dispatch.
+            let grabbed = match inner.nodevec[0]
+                .gizmo_node
+                .find_grab(&inner.nodevec, 0, point)
+            {
+                Some(g) => g,
+                None => return false,
+            };
 
-        if let Some(grabbed) = grabbed_id {
             // Walk up to the root, collecting ancestor indices.
             let mut path = vec![grabbed];
-            let mut parent = bundle.nodevec[grabbed].parent_index;
+            let mut parent = inner.nodevec[grabbed].parent_index;
             while let Some(p) = parent {
                 path.push(p);
-                parent = bundle.nodevec[p].parent_index;
+                parent = inner.nodevec[p].parent_index;
             }
             path.reverse();
-            // Only accept the grab if the path reaches the root (guards
-            // against dangling/orphaned nodes).
-            if !path.is_empty() && path[0] == 0 {
-                self.grab_path = path;
-                return true;
-            }
+            path
+        };
+
+        // Only accept the grab if the path reaches the root (guards
+        // against dangling/orphaned nodes).
+        if !path.is_empty() && path[0] == 0 {
+            self.grab_path = path;
+            return true;
         }
         false
     }
@@ -829,15 +983,16 @@ impl LuaEngine {
             Some(b) => b,
             None => return,
         };
+        let inner = bundle.read();
         let mut local_pt = point;
         for &id in &self.grab_path {
-            let rect = &bundle.nodevec[id].rect;
+            let rect = &inner.nodevec[id].rect;
             local_pt = skia_safe::Point::new(local_pt.x - rect.left(), local_pt.y - rect.top());
         }
         if let Some(&grabbed_id) = self.grab_path.last() {
-            bundle.nodevec[grabbed_id]
+            inner.nodevec[grabbed_id]
                 .gizmo_node
-                .grab_moved(&bundle.nodevec, grabbed_id, local_pt);
+                .grab_moved(&inner.nodevec, grabbed_id, local_pt);
         }
     }
 
@@ -848,7 +1003,7 @@ impl LuaEngine {
     pub fn cancel_grab(&mut self) {
         if let Some(&id) = self.grab_path.last() {
             if let Some(bundle) = &self.current {
-                bundle.nodevec[id].gizmo_node.cancel_grab();
+                bundle.read().nodevec[id].gizmo_node.cancel_grab();
             }
         }
         self.grab_path.clear();
@@ -865,7 +1020,7 @@ impl LuaEngine {
         self.grab_path.clear();
         if let Some(id) = grabbed {
             if let Some(bundle) = &self.current {
-                let fired = bundle.nodevec[id].gizmo_node.ungrab();
+                let fired = bundle.read().nodevec[id].gizmo_node.ungrab();
                 return Some((id, fired));
             }
         }
@@ -944,7 +1099,7 @@ mod reconcile_tests {
     fn button_ptr(engine: &LuaEngine, id: &str) -> usize {
         let bundle = engine.bundle().expect("bundle present");
         let idx = bundle.find_node_by_id(id).expect("id found");
-        match &bundle.nodevec[idx].gizmo_node {
+        match &bundle.read().nodevec[idx].gizmo_node {
             Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
             other => panic!("expected Button, got {}", other.type_str()),
         }
@@ -986,13 +1141,13 @@ return frame {
         // Find the two columns and their buttons
         let a_col = bundle.find_node_by_id("a").unwrap();
         let b_col = bundle.find_node_by_id("b").unwrap();
-        let a_save = bundle.nodevec[a_col].child_indices[0];
-        let b_save = bundle.nodevec[b_col].child_indices[0];
-        let a_ptr_1 = match &bundle.nodevec[a_save].gizmo_node {
+        let a_save = bundle.read().nodevec[a_col].child_indices[0];
+        let b_save = bundle.read().nodevec[b_col].child_indices[0];
+        let a_ptr_1 = match &bundle.read().nodevec[a_save].gizmo_node {
             Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
             _ => panic!("expected button"),
         };
-        let b_ptr_1 = match &bundle.nodevec[b_save].gizmo_node {
+        let b_ptr_1 = match &bundle.read().nodevec[b_save].gizmo_node {
             Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
             _ => panic!("expected button"),
         };
@@ -1002,13 +1157,13 @@ return frame {
         let bundle = engine.bundle().unwrap();
         let a_col = bundle.find_node_by_id("a").unwrap();
         let b_col = bundle.find_node_by_id("b").unwrap();
-        let a_save = bundle.nodevec[a_col].child_indices[0];
-        let b_save = bundle.nodevec[b_col].child_indices[0];
-        let a_ptr_2 = match &bundle.nodevec[a_save].gizmo_node {
+        let a_save = bundle.read().nodevec[a_col].child_indices[0];
+        let b_save = bundle.read().nodevec[b_col].child_indices[0];
+        let a_ptr_2 = match &bundle.read().nodevec[a_save].gizmo_node {
             Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
             _ => panic!("expected button"),
         };
-        let b_ptr_2 = match &bundle.nodevec[b_save].gizmo_node {
+        let b_ptr_2 = match &bundle.read().nodevec[b_save].gizmo_node {
             Gizmo::Button(rc) => Rc::as_ptr(rc) as usize,
             _ => panic!("expected button"),
         };
@@ -1029,10 +1184,10 @@ return column {
 "##;
         let mut engine = LuaEngine::from_source_for_test(source).unwrap();
         engine.execute(None).unwrap();
-        let n1 = engine.bundle().unwrap().nodevec.len();
+        let n1 = engine.bundle().unwrap().read().nodevec.len();
         assert_eq!(n1, 3, "column + two buttons");
         engine.execute(None).unwrap();
-        let n2 = engine.bundle().unwrap().nodevec.len();
+        let n2 = engine.bundle().unwrap().read().nodevec.len();
         assert_eq!(n2, 3, "still column + two buttons after reconcile");
     }
 
@@ -1054,7 +1209,7 @@ end
         engine.execute(None).unwrap();
         let bundle = engine.bundle().unwrap();
         let idx = bundle.find_node_by_id("x").unwrap();
-        assert_eq!(bundle.nodevec[idx].gizmo_node.type_str(), "button_gizmo");
+        assert_eq!(bundle.read().nodevec[idx].gizmo_node.type_str(), "button_gizmo");
 
         // Flip the global and re-execute.
         engine
@@ -1065,6 +1220,143 @@ end
         engine.execute(None).unwrap();
         let bundle = engine.bundle().unwrap();
         let idx = bundle.find_node_by_id("x").unwrap();
-        assert_eq!(bundle.nodevec[idx].gizmo_node.type_str(), "label_gizmo");
+        assert_eq!(bundle.read().nodevec[idx].gizmo_node.type_str(), "label_gizmo");
+    }
+
+    fn frame_ptr(bundle: &WatBundle, id: &str) -> usize {
+        let idx = bundle.find_node_by_id(id).expect("id found");
+        let inner = bundle.read();
+        match &inner.nodevec[idx].gizmo_node {
+            Gizmo::Frame(rc) => Rc::as_ptr(rc) as usize,
+            other => panic!("expected Frame, got {}", other.type_str()),
+        }
+    }
+
+    // End-to-end for the retained-tree hot reload: same structure → gizmos
+    // reused in place, host runtime state (the active page) survives, and the
+    // Lua `draw_index` does NOT clobber it.
+    #[test]
+    fn reload_in_place_preserves_active_page_and_identity() {
+        let path = std::env::temp_dir().join("wat_reload_match.lua");
+        let p = path.to_str().unwrap();
+        std::fs::write(&path, r##"return wat {
+  switcher { id = "sw", draw_index = 0,
+    frame { id = "p0" },
+    frame { id = "p1", background_color = "#111111ff" },
+  },
+}"##).unwrap();
+
+        let bundle = parse(p).unwrap();
+        let sw_idx = bundle.find_node_by_id("sw").unwrap();
+        // User navigates to page 1 at runtime.
+        bundle.at_index(sw_idx).as_switcher().unwrap().borrow_mut().draw_index = 1;
+        let p1_before = frame_ptr(&bundle, "p1");
+
+        // Edit only a prop; Lua still declares draw_index = 0.
+        std::fs::write(&path, r##"return wat {
+  switcher { id = "sw", draw_index = 0,
+    frame { id = "p0" },
+    frame { id = "p1", background_color = "#222222ff" },
+  },
+}"##).unwrap();
+        let outcome = reload_in_place(&bundle, p).unwrap();
+
+        assert_eq!(outcome, ReloadOutcome::InPlace);
+        assert_eq!(
+            bundle.at_index(sw_idx).as_switcher().unwrap().borrow().draw_index,
+            1,
+            "active page survives reload (Lua draw_index must not clobber it)"
+        );
+        assert_eq!(p1_before, frame_ptr(&bundle, "p1"), "frame reused, not rebuilt");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // The regression that motivated per-node diffing: an in-place reload that
+    // edits one node must not reset the *runtime* state (live text, hidden) of
+    // the nodes it didn't touch.
+    #[test]
+    fn reload_in_place_keeps_runtime_state_of_unedited_nodes() {
+        let path = std::env::temp_dir().join("wat_reload_runtime.lua");
+        let p = path.to_str().unwrap();
+        std::fs::write(&path, r##"return wat { frame { id = "root",
+  label { id = "title", text = "Track" },
+  label { id = "sub", text = "Artist", text_color = "#111111ff" },
+} }"##).unwrap();
+
+        let bundle = parse(p).unwrap();
+        let title_idx = bundle.find_node_by_id("title").unwrap();
+        // Host writes live content and hides the node at runtime.
+        bundle.at_index(title_idx).as_label().unwrap().borrow_mut().text =
+            Some("Real Song".to_string());
+        bundle.set_hidden(title_idx, true);
+
+        // Edit ONLY `sub` (title's source is unchanged between the two loads).
+        std::fs::write(&path, r##"return wat { frame { id = "root",
+  label { id = "title", text = "Track" },
+  label { id = "sub", text = "Artist", text_color = "#222222ff" },
+} }"##).unwrap();
+        assert_eq!(reload_in_place(&bundle, p).unwrap(), ReloadOutcome::InPlace);
+
+        // Untouched node kept its runtime text and runtime `hidden`, rather than
+        // snapping back to the Lua default "Track"/visible.
+        let title = bundle.at_index(title_idx).as_label().unwrap();
+        assert_eq!(title.borrow().text.as_deref(), Some("Real Song"));
+        assert!(bundle.read().nodevec[title_idx].hidden.get(), "runtime hidden preserved");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Moving/resizing a node (a geometry-only edit) must reposition it WITHOUT
+    // resetting its runtime content — the reported "edit a rect, the label
+    // vanishes" bug.
+    #[test]
+    fn reload_in_place_reposition_preserves_runtime_text() {
+        let path = std::env::temp_dir().join("wat_reload_rect.lua");
+        let p = path.to_str().unwrap();
+        // Label with an empty Lua text — its text only ever comes from the host.
+        std::fs::write(&path, r##"return wat { frame { id = "root",
+  label { id = "live", rect = {10, 20, 200, 30}, text = "" },
+} }"##).unwrap();
+
+        let bundle = parse(p).unwrap();
+        let idx = bundle.find_node_by_id("live").unwrap();
+        bundle.at_index(idx).as_label().unwrap().borrow_mut().text = Some("Now Playing".to_string());
+
+        // Move the label (geometry-only change).
+        std::fs::write(&path, r##"return wat { frame { id = "root",
+  label { id = "live", rect = {10, 80, 200, 30}, text = "" },
+} }"##).unwrap();
+        assert_eq!(reload_in_place(&bundle, p).unwrap(), ReloadOutcome::InPlace);
+
+        // Text survived (would be reset to "" by a blanket apply_props), and the
+        // node actually moved.
+        assert_eq!(
+            bundle.at_index(idx).as_label().unwrap().borrow().text.as_deref(),
+            Some("Now Playing"),
+        );
+        assert_eq!(bundle.read().nodevec[idx].rect.top(), 80.0, "node repositioned");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Structural change → the live tree is left untouched and the caller is
+    // told to fall back to a full rebuild.
+    #[test]
+    fn reload_in_place_bails_on_structural_change() {
+        let path = std::env::temp_dir().join("wat_reload_change.lua");
+        let p = path.to_str().unwrap();
+        std::fs::write(&path, r##"return wat { frame { id = "root", frame { id = "a" } } }"##).unwrap();
+
+        let bundle = parse(p).unwrap();
+        let root_ptr = frame_ptr(&bundle, "root");
+        let n_before = bundle.read().nodevec.len();
+
+        // Add a sibling → shape changes.
+        std::fs::write(&path, r##"return wat { frame { id = "root", frame { id = "a" }, frame { id = "b" } } }"##).unwrap();
+        let outcome = reload_in_place(&bundle, p).unwrap();
+
+        assert_eq!(outcome, ReloadOutcome::StructureChanged);
+        assert_eq!(bundle.read().nodevec.len(), n_before, "old tree intact after bail");
+        assert!(bundle.find_node_by_id("b").is_none(), "new node not installed");
+        assert_eq!(root_ptr, frame_ptr(&bundle, "root"), "live gizmos untouched");
+        let _ = std::fs::remove_file(&path);
     }
 }

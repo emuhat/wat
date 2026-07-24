@@ -159,14 +159,8 @@ impl ButtonGizmo {
         if !self.shadow {
             return 0.0;
         }
-        match self.shape {
-            // draw_rounded_rect's shadow is hardcoded: offset (4, 4), blur 10.
-            ButtonShape::RoundedRect => 4.0 + 10.0 * 3.0,
-            ButtonShape::Circle => {
-                self.shadow_offset_x.abs().max(self.shadow_offset_y.abs())
-                    + self.shadow_blur_radius * 3.0
-            }
-        }
+        // Both shapes draw their shadow from the pack's offset/blur props.
+        self.shadow_offset_x.abs().max(self.shadow_offset_y.abs()) + self.shadow_blur_radius * 3.0
     }
 
     fn draw_circle(
@@ -237,15 +231,15 @@ impl ButtonGizmo {
 
         if self.shadow {
             let mut shadow_paint = Paint::default();
-            shadow_paint.set_color(Color::from_argb(128, 0, 0, 0));
+            shadow_paint.set_color(self.shadow_color.resolve(&resources));
             shadow_paint.set_anti_alias(true);
             shadow_paint.set_mask_filter(MaskFilter::blur(
                 skia_safe::BlurStyle::Normal,
-                10.0,
+                self.shadow_blur_radius,
                 None,
             ));
 
-            let shadow_offset = Point::new(4.0, 4.0);
+            let shadow_offset = Point::new(self.shadow_offset_x, self.shadow_offset_y);
             let shadow_rrect = rrect.with_offset(shadow_offset);
 
             canvas.draw_rrect(shadow_rrect, &shadow_paint);

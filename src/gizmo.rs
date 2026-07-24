@@ -27,6 +27,11 @@ fn starts_with_underscore(s: &str) -> bool {
     s.chars().next() == Some('_')
 }
 
+/// `Clone` is an `Rc` clone in every arm: the handle is duplicated, the
+/// underlying `RefCell<..Gizmo>` is shared. Reconciliation relies on this to
+/// reuse a gizmo in the new tree *without* tearing it out of the old one, so a
+/// reload that turns out to be structural can bail with the live tree intact.
+#[derive(Clone)]
 pub enum Gizmo {
     Button(Rc<RefCell<ButtonGizmo>>),
     CustomDraw(Rc<RefCell<CustomDrawGizmo>>),

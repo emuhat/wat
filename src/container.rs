@@ -97,12 +97,13 @@ impl WatContainer {
         if self.bundle.damage_pending() {
             return true;
         }
+        let inner = self.bundle.read();
         // An SVG still decoding will change the picture when it lands.
-        if self.bundle.resources.svg_cache.borrow().has_pending() {
+        if inner.resources.svg_cache.borrow().has_pending() {
             return true;
         }
-        let root = &self.bundle.nodevec[0];
-        root.gizmo_node.is_animating(&self.bundle.nodevec, 0)
+        let root = &inner.nodevec[0];
+        root.gizmo_node.is_animating(&inner.nodevec, 0)
     }
 
     /// Why `needs_redraw` is returning true, for diagnostics. `None` when it
@@ -114,12 +115,13 @@ impl WatContainer {
                 None => "damage requested".to_string(),
             });
         }
-        if self.bundle.resources.svg_cache.borrow().has_pending() {
+        let inner = self.bundle.read();
+        if inner.resources.svg_cache.borrow().has_pending() {
             return Some("svg load in flight".to_string());
         }
-        let root = &self.bundle.nodevec[0];
+        let root = &inner.nodevec[0];
         root.gizmo_node
-            .animating_reason(&self.bundle.nodevec, 0)
+            .animating_reason(&inner.nodevec, 0)
             .map(|w| format!("animating: {w}"))
     }
 
@@ -131,13 +133,16 @@ impl WatContainer {
     pub fn render(&self, canvas: &skia_safe::Canvas) {
         canvas.clear(Color::BLACK);
 
-        // Drain any async SVG loads that completed since the last frame.
-        // Must come before `render_frame` so newly-ready entries are
-        // visible to `SvgCache::get()` calls made during render.
-        self.bundle.resources.svg_cache.borrow_mut().tick();
+        {
+            let inner = self.bundle.read();
+            // Drain any async SVG loads that completed since the last frame.
+            // Must come before `render_frame` so newly-ready entries are
+            // visible to `SvgCache::get()` calls made during render.
+            inner.resources.svg_cache.borrow_mut().tick();
 
-        // Ages out shaped-text entries nothing has drawn in a while.
-        self.bundle.resources.text_cache.borrow_mut().tick();
+            // Ages out shaped-text entries nothing has drawn in a while.
+            inner.resources.text_cache.borrow_mut().tick();
+        }
 
         self.update_tree();
 
@@ -154,8 +159,9 @@ impl WatContainer {
         }
         self.bundle.request_redraw();
 
+        let inner = self.bundle.read();
+        let nodevec = &inner.nodevec;
         let mut new_pt = point;
-        let nodevec = &self.bundle.nodevec;
 
         // Loop through every ID in the path
         for id in &self.grab_path {
@@ -165,7 +171,7 @@ impl WatContainer {
         }
 
         if let Some(grabbed_id) = self.grab_path.last() {
-            self.bundle.nodevec[*grabbed_id]
+            nodevec[*grabbed_id]
                 .gizmo_node
                 .grab_moved(nodevec, *grabbed_id, new_pt);
         }
@@ -181,12 +187,14 @@ impl WatContainer {
             grab_path.push(grabbed_id);
 
             // Loop back until there is no parent ID
-            let nodevec = &self.bundle.nodevec;
+            let inner = self.bundle.read();
+            let nodevec = &inner.nodevec;
             let mut parent_id = nodevec[grabbed_id].parent_index;
             while parent_id.is_some() {
                 grab_path.push(parent_id.unwrap());
                 parent_id = nodevec[parent_id.unwrap()].parent_index;
             }
+            drop(inner);
             grab_path.reverse();
 
             // for index in &grab_path {}
@@ -205,33 +213,34 @@ impl WatContainer {
         // from ending the press flash.
         self.bundle.request_redraw();
         if let Some(grabbed_id) = self.grab_path.last() {
-            self.bundle.nodevec[*grabbed_id].gizmo_node.ungrab();
+            self.bundle.read().nodevec[*grabbed_id].gizmo_node.ungrab();
         }
 
         self.grab_path = vec![]; // release it regardless
     }
 
     pub fn render_frame(&self, canvas: &skia_safe::canvas::Canvas) {
-        let wat = &self.bundle.nodevec[0];
-        wat.gizmo_node.render(
-            &self.bundle.nodevec,
+        let inner = self.bundle.read();
+        inner.nodevec[0].gizmo_node.render(
+            &inner.nodevec,
             0, // root
             canvas,
-            &self.bundle.resources,
+            &inner.resources,
         );
     }
 
     pub fn update_tree(&self) {
-        let node = &self.bundle.nodevec[0];
-        node.gizmo_node.update(&self.bundle.nodevec, 0);
+        let inner = self.bundle.read();
+        inner.nodevec[0].gizmo_node.update(&inner.nodevec, 0);
     }
 
     pub fn find_grab(&self, bundle: &WatBundle, point: skia_safe::Point) -> Option<usize> {
-        let root_node = &bundle.nodevec[0];
+        let inner = bundle.read();
+        let root_node = &inner.nodevec[0];
 
         // FIXME why are we not using xfpoint??
         if let Some(_xf_point) = root_node.check_and_transform_point(point) {
-            return root_node.gizmo_node.find_grab(&bundle.nodevec, 0, point);
+            return root_node.gizmo_node.find_grab(&inner.nodevec, 0, point);
         }
 
         None
