@@ -21,6 +21,9 @@ pub struct RectGizmo {
     // then render children inside the layer. `None` = opaque fill.
     pub backdrop_blur: Option<f32>,
     pub gradient: Option<BackgroundGradient>,
+    // Win9x group-box break: omit `(x, width)` of the top edge's stroke so a
+    // label can sit in the gap. `x` is relative to the rect's left edge.
+    pub border_gap: Option<(f32, f32)>,
     pub active: bool,
     pub active_color: Option<WatColor>,
     pub active_gradient: Option<BackgroundGradient>,
@@ -28,6 +31,37 @@ pub struct RectGizmo {
 }
 
 impl RectGizmo {
+    /// Stroke the border, optionally omitting a span of the top edge so a
+    /// label can sit in the break (Win9x group-box style). The gap is cut out
+    /// of the clip rather than overpainted, so it draws *nothing* there and
+    /// whatever is behind the rect — a gradient, an image — shows through.
+    fn draw_border(&self, canvas: &Canvas, rrect: &RRect, color: skia_safe::Color) {
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(PaintStyle::Stroke);
+        paint.set_stroke_width(self.border_width);
+        paint.set_color(color);
+
+        let Some((gap_x, gap_w)) = self.border_gap else {
+            canvas.draw_rrect(rrect, &paint);
+            return;
+        };
+
+        // The stroke straddles the edge, so the band has to reach a full
+        // border_width either side of it to leave no sliver behind.
+        let b = rrect.bounds();
+        let band = Rect::from_ltrb(
+            b.left() + gap_x,
+            b.top() - self.border_width,
+            b.left() + gap_x + gap_w,
+            b.top() + self.border_width,
+        );
+        canvas.save();
+        canvas.clip_rect(band, skia_safe::ClipOp::Difference, true);
+        canvas.draw_rrect(rrect, &paint);
+        canvas.restore();
+    }
+
     pub fn render(
         &self,
         nodevec: &Vec<WatNode>,
@@ -96,12 +130,7 @@ impl RectGizmo {
 
             // Border last, unclipped, so the stroke spans the AA edge cleanly.
             if let Some(bc) = self.border_color {
-                let mut paint = Paint::default();
-                paint.set_anti_alias(true);
-                paint.set_style(PaintStyle::Stroke);
-                paint.set_stroke_width(self.border_width);
-                paint.set_color(bc.resolve(resources));
-                canvas.draw_rrect(rrect, &paint);
+                self.draw_border(canvas, &rrect, bc.resolve(resources));
             }
         } else {
             let fill_color = if self.active {
@@ -145,12 +174,7 @@ impl RectGizmo {
 
             // Border last so it renders on top of children and spans the AA edge cleanly.
             if let Some(bc) = border {
-                let mut border_paint = Paint::default();
-                border_paint.set_anti_alias(true);
-                border_paint.set_style(PaintStyle::Stroke);
-                border_paint.set_stroke_width(self.border_width);
-                border_paint.set_color(bc.resolve(resources));
-                canvas.draw_rrect(rrect, &border_paint);
+                self.draw_border(canvas, &rrect, bc.resolve(resources));
             }
         }
     }
@@ -201,6 +225,7 @@ impl RectGizmo {
             shadow_blur: 8.0,
             backdrop_blur: None,
             gradient: None,
+            border_gap: None,
             active: false,
             active_color: None,
             active_gradient: None,
@@ -237,6 +262,9 @@ impl RectGizmo {
                 point1: parse_helpers::get_point_prop(props, "gradient_point1"),
             })
         };
+        // `border_gap = {x, width}` — reuses the 2-tuple point parser.
+        self.border_gap =
+            parse_helpers::get_point_prop(props, "border_gap").map(|p| (p.x, p.y));
         self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(false);
         self.active_color = parse_helpers::get_color_prop(props, "active_color", resources);
         self.active_gradient = {

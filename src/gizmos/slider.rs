@@ -14,6 +14,46 @@ use skia_safe::{Canvas, MaskFilter};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// What the bar is currently expressing about `slider_pos`.
+///
+/// A progress bar and an indeterminate "working on it" bar are the same widget
+/// in different states, not two widgets: the only thing that changes is whether
+/// a position exists and whether it has been reached yet. Keeping all three in
+/// one gizmo is what stops the bar geometry, colors and rect from having to be
+/// duplicated (and kept in sync by hand) in a stand-in that swaps places with
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Progress {
+    /// `slider_pos` is the truth — normal interactive / progress rendering.
+    Settled,
+    /// No position exists yet: a request is in flight and nothing has reported
+    /// back. There is nothing honest to point at, so the bar sweeps.
+    Unknown,
+    /// `slider_pos` is where we're going but not where we are yet (a seek in
+    /// flight). The bar parks at the target and pulses, because the position is
+    /// known and the arrival time isn't.
+    Pending,
+}
+
+/// One full left→right→left traverse of the `Unknown` sweep, in seconds.
+const SWEEP_PERIOD: f32 = 1.7;
+/// Width of the sweeping segment, as a fraction of the track.
+const SWEEP_SEGMENT_FRAC: f32 = 0.28;
+/// One full dim→bright cycle of the `Pending` pulse, in seconds.
+const PULSE_PERIOD: f32 = 1.1;
+/// How far the `Pending` pulse dims the fill at its trough, as an alpha scale.
+const PULSE_MIN_ALPHA: f32 = 0.35;
+/// Longest a non-`Settled` state may persist before the gizmo drops back to
+/// `Settled` on its own.
+///
+/// This is a rendering invariant rather than app policy: a non-`Settled` bar
+/// reports `is_animating`, so one that never resolved would pin the host's
+/// render loop at full rate forever. Deciding what a stalled *request* means is
+/// the caller's business; refusing to animate indefinitely is ours. Generous —
+/// this is the "nothing ever reported back" backstop, not a real timeout.
+const PROGRESS_DEADLINE: Duration = Duration::from_secs(25);
 
 /// Smoothing config for the slider thumb. Operates in normalized 0..1 travel.
 /// Prediction is cranked (slider travel is short and you're aiming at a value,
@@ -47,6 +87,12 @@ pub struct SliderGizmo {
     pub show_knob: bool,
     pub slider_pos: f32,
     pub pressed: bool,
+    /// Whether `slider_pos` is the truth, a guess, or absent. Runtime state,
+    /// not a prop — set it with `set_progress`.
+    progress: Progress,
+    /// When the current non-`Settled` state began, for the sweep/pulse phase
+    /// and the deadline. `None` while `Settled`.
+    progress_since: Option<Instant>,
     on_value_changed: Option<Box<dyn FnMut(f32)>>,
     on_ungrab: Option<Box<dyn FnMut(f32)>>,
     /// Eases/predicts the thumb between sparse touch samples. Only drives
@@ -71,6 +117,13 @@ impl SliderGizmo {
         if !self.show_knob {
             return None;
         }
+        // Nothing to drag toward while the bar isn't showing a real position —
+        // a stray touch mid-load must not turn into a seek. Guarding here (as
+        // opposed to hiding the bar behind a non-interactive stand-in) means
+        // the refusal can't be defeated by forgetting to swap the nodes.
+        if self.progress != Progress::Settled {
+            return None;
+        }
         // Jump to the press location (no easing on the initial grab) and clear
         // any stale motion, so the thumb snaps to the finger and the drag eases
         // from there.
@@ -93,12 +146,42 @@ impl SliderGizmo {
     /// position and commits the non-predicted eased value. No-op while idle so
     /// callers retain ownership of `slider_pos`.
     /// While held, the smoother eases the thumb toward the finger on every
-    /// frame, so held == animating even if no new touch sample arrived.
+    /// frame, so held == animating even if no new touch sample arrived. The
+    /// sweep and pulse derive their phase from wall-clock, so they owe frames
+    /// too — reporting them here is what lets the host keep idle-skipping
+    /// frames the rest of the time instead of being asked to redraw manually.
     pub fn is_animating(&self) -> bool {
-        self.pressed
+        self.pressed || self.progress != Progress::Settled
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
+    /// Set what the bar is expressing. Re-asserting the current state is a
+    /// no-op, so a second request arriving mid-wait doesn't restart the sweep
+    /// from the left edge.
+    pub fn set_progress(&mut self, progress: Progress) {
+        if self.progress == progress {
+            return;
+        }
+        self.progress = progress;
+        self.progress_since = match progress {
+            Progress::Settled => None,
+            _ => Some(Instant::now()),
+        };
     }
 
     pub fn update(&mut self) {
+        if let Some(since) = self.progress_since {
+            if since.elapsed() >= PROGRESS_DEADLINE {
+                println!(
+                    "slider: {:?} never resolved after {PROGRESS_DEADLINE:?} — back to Settled",
+                    self.progress
+                );
+                self.set_progress(Progress::Settled);
+            }
+        }
         if !self.pressed {
             return;
         }
@@ -153,10 +236,29 @@ impl SliderGizmo {
         let radius = 4.0;
         let r = skia_safe::Vector::new(radius, radius);
         let z = skia_safe::Vector::new(0.0, 0.0);
+        let full_rrect = RRect::new_rect_xy(bar_rect, radius, radius);
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
 
-        if let Some(elapsed_color) = self.bar_elapsed_color {
+        if self.progress == Progress::Unknown {
+            // Indeterminate: the whole track is "remaining", with a segment
+            // traversing it. Eased with a cosine over the full period, so the
+            // segment stops dead at each end rather than bouncing off it —
+            // which reads as deliberate rather than mechanical.
+            paint.set_color(self.bar_fill_color.resolve(&resources));
+            canvas.draw_rrect(full_rrect, &paint);
+
+            let eased = self.phase_eased(SWEEP_PERIOD);
+            let seg_w = w * SWEEP_SEGMENT_FRAC;
+            canvas.save();
+            canvas.clip_rrect(full_rrect, None, true);
+            paint.set_color(self.progress_accent(&resources));
+            canvas.draw_rect(
+                Rect::from_xywh(x + (w - seg_w) * eased, bar_rect.top(), seg_w, h),
+                &paint,
+            );
+            canvas.restore();
+        } else if let Some(elapsed_color) = self.bar_elapsed_color {
             // Two-tone: left half (elapsed) + right half (remaining).
             // Each half has rounded outer corners and square inner corners so
             // the two segments meet cleanly at the thumb position.
@@ -166,7 +268,7 @@ impl SliderGizmo {
             // Left (elapsed) — round TL/BL, square TR/BR
             let left_rect = Rect::from_xywh(x, y - h / 2.0, w * pos, h);
             let left_rrect = RRect::new_rect_radii(left_rect, &[r, z, z, r]);
-            paint.set_color(elapsed_color.resolve(&resources));
+            paint.set_color(self.fade_if_pending(elapsed_color.resolve(&resources)));
             canvas.draw_rrect(left_rrect, &paint);
 
             // Right (remaining) — square TL/BL, round TR/BR
@@ -175,13 +277,11 @@ impl SliderGizmo {
             paint.set_color(self.bar_fill_color.resolve(&resources));
             canvas.draw_rrect(right_rrect, &paint);
         } else {
-            let rrect = RRect::new_rect_xy(bar_rect, radius, radius);
             paint.set_color(self.bar_fill_color.resolve(&resources));
-            canvas.draw_rrect(rrect, &paint);
+            canvas.draw_rrect(full_rrect, &paint);
         }
 
         // Outline (stroke) on top of full bar
-        let full_rrect = RRect::new_rect_xy(bar_rect, radius, radius);
         let mut stroke_paint = Paint::default();
         stroke_paint.set_color(self.bar_stroke_color.resolve(&resources));
         stroke_paint.set_anti_alias(true);
@@ -189,10 +289,42 @@ impl SliderGizmo {
         stroke_paint.set_stroke_width(2.0);
         canvas.draw_rrect(full_rrect, &stroke_paint);
 
-        if self.show_knob {
+        // No knob while indeterminate: there is no position for it to point at,
+        // and it isn't grabbable in that state either.
+        if self.show_knob && self.progress != Progress::Unknown {
             let xoff = w * self.slider_pos.clamp(0.0, 1.0);
             self.draw_circle_with_shadow(canvas, &resources, Point::new(x + xoff, y), self.knob_radius);
         }
+    }
+
+    /// Cosine-eased 0→1→0 over `period` seconds, phased from when the current
+    /// non-`Settled` state began. Zero velocity at both extremes.
+    fn phase_eased(&self, period: f32) -> f32 {
+        let Some(since) = self.progress_since else {
+            return 0.0;
+        };
+        let phase = (since.elapsed().as_secs_f32() / period).fract();
+        0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
+    }
+
+    /// The color that carries progress: the elapsed fill if the caller declared
+    /// one, else the knob's. Sliders that show progress already color it one of
+    /// those two ways, so the sweep never needs its own palette.
+    fn progress_accent(&self, resources: &Resources) -> Color {
+        self.bar_elapsed_color
+            .unwrap_or(self.knob_fill_color)
+            .resolve(resources)
+    }
+
+    /// Breathe a color's alpha while `Pending`, pass it through otherwise. The
+    /// bar is parked somewhere real, so it stays put and dims instead of
+    /// moving — position is known, arrival isn't.
+    fn fade_if_pending(&self, c: Color) -> Color {
+        if self.progress != Progress::Pending {
+            return c;
+        }
+        let k = PULSE_MIN_ALPHA + (1.0 - PULSE_MIN_ALPHA) * self.phase_eased(PULSE_PERIOD);
+        Color::from_argb((c.a() as f32 * k).round() as u8, c.r(), c.g(), c.b())
     }
 
     fn point_to_norm(&self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) -> f32 {
@@ -225,11 +357,11 @@ impl SliderGizmo {
 
         // --- Main Circle ---
         let mut circle_paint = Paint::default();
-        circle_paint.set_color(if self.pressed {
+        circle_paint.set_color(self.fade_if_pending(if self.pressed {
             self.knob_pressed_fill_color.resolve(&resources)
         } else {
             self.knob_fill_color.resolve(&resources)
-        });
+        }));
         circle_paint.set_anti_alias(true);
         canvas.draw_circle(center, radius, &circle_paint);
 
@@ -260,6 +392,8 @@ impl SliderGizmo {
             show_knob: true,
             slider_pos: 0.2,
             pressed: false,
+            progress: Progress::Settled,
+            progress_since: None,
             on_value_changed: None,
             on_ungrab: None,
             smoother: Smoother::new(SLIDER_SMOOTHING, 0.2),
@@ -272,7 +406,7 @@ impl SliderGizmo {
     }
 
     /// Apply immutable prop fields. Preserves `slider_pos`, `pressed`,
-    /// `on_value_changed`, `on_ungrab`. NOTE: `slider_pos` is currently
+    /// `progress`, `on_value_changed`, `on_ungrab`. NOTE: `slider_pos` is currently
     /// treated as pure state (not a prop); Step B will add an `initialized`
     /// gate that reads it from props on first apply only.
     pub fn apply_props(
