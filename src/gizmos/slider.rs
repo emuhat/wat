@@ -41,8 +41,20 @@ pub enum Progress {
 const SWEEP_PERIOD: f32 = 1.7;
 /// Width of the sweeping segment, as a fraction of the track.
 const SWEEP_SEGMENT_FRAC: f32 = 0.28;
-/// One full dim→bright cycle of the `Pending` pulse, in seconds.
-const PULSE_PERIOD: f32 = 1.1;
+/// One full bright→dim→bright cycle of the `Pending` pulse, in seconds. Public
+/// alongside [`PENDING_GRACE`] so a caller taking deterministic snapshots can
+/// wait to a known point in the cycle.
+pub const PULSE_PERIOD: f32 = 1.1;
+/// How long `Pending` renders exactly like `Settled` before it starts pulsing.
+///
+/// A seek that resolves quickly — anything local — would otherwise flash the
+/// pulse for a frame or two on every drag, which reads as a glitch rather than
+/// as information. Waiting means the treatment appears only when there is real
+/// latency to communicate, which is the only time it says anything.
+///
+/// Public because a caller rendering deterministic snapshots has to be able to
+/// wait it out.
+pub const PENDING_GRACE: Duration = Duration::from_millis(180);
 /// How far the `Pending` pulse dims the fill at its trough, as an alpha scale.
 const PULSE_MIN_ALPHA: f32 = 0.35;
 /// Longest a non-`Settled` state may persist before the gizmo drops back to
@@ -117,11 +129,16 @@ impl SliderGizmo {
         if !self.show_knob {
             return None;
         }
-        // Nothing to drag toward while the bar isn't showing a real position —
-        // a stray touch mid-load must not turn into a seek. Guarding here (as
-        // opposed to hiding the bar behind a non-interactive stand-in) means
-        // the refusal can't be defeated by forgetting to swap the nodes.
-        if self.progress != Progress::Settled {
+        // `Unknown` only: there is no position to drag away from, so a stray
+        // touch mid-load must not turn into a seek. Guarding here (as opposed to
+        // hiding the bar behind a non-interactive stand-in) means the refusal
+        // can't be defeated by forgetting to swap the nodes.
+        //
+        // `Pending` stays grabbable on purpose. It has a real position, and a
+        // second seek supersedes the first — refusing would leave the bar dead
+        // to the touch for as long as a slow seek takes, which is exactly when
+        // someone is most likely to want to move it again.
+        if self.progress == Progress::Unknown {
             return None;
         }
         // Jump to the press location (no easing on the initial grab) and clear
@@ -319,11 +336,27 @@ impl SliderGizmo {
     /// Breathe a color's alpha while `Pending`, pass it through otherwise. The
     /// bar is parked somewhere real, so it stays put and dims instead of
     /// moving — position is known, arrival isn't.
+    ///
+    /// Silent for the first `PENDING_GRACE`, and phased from the end of it, so a
+    /// seek that resolves quickly shows nothing at all and a slow one starts its
+    /// first dim from full brightness.
     fn fade_if_pending(&self, c: Color) -> Color {
         if self.progress != Progress::Pending {
             return c;
         }
-        let k = PULSE_MIN_ALPHA + (1.0 - PULSE_MIN_ALPHA) * self.phase_eased(PULSE_PERIOD);
+        let Some(waited) = self
+            .progress_since
+            .map(|since| since.elapsed())
+            .filter(|waited| *waited >= PENDING_GRACE)
+        else {
+            return c;
+        };
+        // Starts at 1 and dips to the trough mid-cycle, unlike the sweep's
+        // 0→1→0: the pulse has to begin at the brightness the bar was already
+        // drawn at, or grace expiring would pop it darker in a single frame.
+        let phase = ((waited - PENDING_GRACE).as_secs_f32() / PULSE_PERIOD).fract();
+        let eased = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+        let k = PULSE_MIN_ALPHA + (1.0 - PULSE_MIN_ALPHA) * eased;
         Color::from_argb((c.a() as f32 * k).round() as u8, c.r(), c.g(), c.b())
     }
 

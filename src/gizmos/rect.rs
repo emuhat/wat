@@ -1,5 +1,8 @@
 use crate::base::PropType;
 use crate::color::WatColor;
+use crate::helpers::bevel::{
+    bevel_edge_colors, bevel_fill_shader, draw_two_tone_edge, BEVEL_EDGE_WIDTH,
+};
 use crate::node::{BackgroundGradient, WatNode};
 use crate::parse_helpers;
 use std::cell::RefCell;
@@ -21,6 +24,26 @@ pub struct RectGizmo {
     // then render children inside the layer. `None` = opaque fill.
     pub backdrop_blur: Option<f32>,
     pub gradient: Option<BackgroundGradient>,
+    // Raised-surface treatment: a vertical sheen over the fill plus a two-tone
+    // inner edge (light top-left, dark bottom-right). Shares the button's
+    // implementation, whose constants are tuned for a ~50px face — a big panel
+    // wants `bevel_strength` well under 1.0. Ignored when `gradient` is set,
+    // which owns the fill; and when the fill is fully transparent, since there
+    // is no surface to raise.
+    pub bevel: bool,
+    pub bevel_strength: f32,
+    // The lit edge, independently of the fill sheen. A button is small enough
+    // that one knob can drive both, but a panel generally wants the opposite of
+    // what that couples: a nearly flat face (low `bevel_strength`, or the sheen
+    // reads as paint across hundreds of px) with a pronounced rim. Defaults to
+    // `bevel_strength`, so a caller that sets neither gets the button behavior.
+    pub bevel_edge_strength: Option<f32>,
+    // Blur sigma for that edge, clipped to the shape so it falls off inward
+    // only — a lit rim rather than a drawn line. 0 = crisp.
+    pub bevel_edge_blur: f32,
+    // How much of the edge's dark bottom-right tone to keep. 1.0 is the classic
+    // two-tone bevel; toward 0 the rim stays lit the whole way round.
+    pub bevel_edge_shadow: f32,
     // Win9x group-box break: omit `(x, width)` of the top edge's stroke so a
     // label can sit in the gap. `x` is relative to the rect's left edge.
     pub border_gap: Option<(f32, f32)>,
@@ -141,12 +164,57 @@ impl RectGizmo {
             let fill_gradient = if self.active { self.active_gradient.as_ref().or(self.gradient.as_ref()) } else { self.gradient.as_ref() };
             let border = if self.active { self.active_border_color.as_ref().or(self.border_color.as_ref()) } else { self.border_color.as_ref() };
 
-            // Fill
+            // Fill. With `bevel` set, a sheen shader derived from the fill
+            // color replaces the flat color — the gradient prop, when present,
+            // owns the fill instead and suppresses it.
+            let resolved_fill = fill_color.resolve(resources);
+            let beveled = self.bevel && fill_gradient.is_none() && resolved_fill.a() > 0;
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
             paint.set_style(PaintStyle::Fill);
-            paint.set_color(fill_color.resolve(resources));
+            if beveled {
+                paint.set_shader(bevel_fill_shader(
+                    &skia_rect,
+                    resolved_fill,
+                    self.bevel_strength,
+                    false,
+                ));
+            }
+            paint.set_color(resolved_fill);
             canvas.draw_rrect(rrect, &paint);
+            paint.set_shader(None);
+
+            // Inner bevel edge: highlight along the top+left edges, shadow
+            // along the bottom+right. Inset half the stroke width so it sits
+            // fully inside the fill rather than straddling the outline. Drawn
+            // before children so content isn't dimmed by the bottom-right
+            // shadow; the border (if any) still goes on top of everything.
+            //
+            // A border is inset past as well: it straddles the outline, so it
+            // covers `border_width / 2` of the fill, and a bevel at the bare
+            // half-stroke inset would just be painted over by it. Stepping in
+            // gives the intended stack — dark outline, then the lit edge just
+            // inside it, which is what reads as a raised panel with a rim.
+            if beveled {
+                let edge_strength = self.bevel_edge_strength.unwrap_or(self.bevel_strength);
+                let ew = BEVEL_EDGE_WIDTH * edge_strength;
+                let border_inset = if border.is_some() { self.border_width * 0.5 } else { 0.0 };
+                let inset = border_inset + ew * 0.5;
+                let inner = skia_rect.with_inset((inset, inset));
+                let r = (self.corner_radius - inset).max(0.0);
+                let inner_rrect = RRect::new_rect_xy(inner, r, r);
+                let (tl, br) = bevel_edge_colors(edge_strength, self.bevel_edge_shadow, false);
+                let blur = (self.bevel_edge_blur > 0.0).then_some(self.bevel_edge_blur);
+                // Clip to the card outline so a blurred edge spills inward
+                // only — the outward half would otherwise sit on top of the
+                // drop shadow and haze the silhouette.
+                canvas.save();
+                canvas.clip_rrect(rrect, skia_safe::ClipOp::Intersect, true);
+                draw_two_tone_edge(canvas, &inner, ew, blur, tl, br, |c, p| {
+                    c.draw_rrect(inner_rrect, p);
+                });
+                canvas.restore();
+            }
 
             // Gradient overlay
             if let Some(grad) = fill_gradient {
@@ -225,6 +293,11 @@ impl RectGizmo {
             shadow_blur: 8.0,
             backdrop_blur: None,
             gradient: None,
+            bevel: false,
+            bevel_strength: 1.0,
+            bevel_edge_strength: None,
+            bevel_edge_blur: 0.0,
+            bevel_edge_shadow: 1.0,
             border_gap: None,
             active: false,
             active_color: None,
@@ -262,6 +335,22 @@ impl RectGizmo {
                 point1: parse_helpers::get_point_prop(props, "gradient_point1"),
             })
         };
+        self.bevel = parse_helpers::get_bool_prop(props, "bevel").unwrap_or(false);
+        self.bevel_strength = parse_helpers::get_f32_prop(props, "bevel_strength")
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        // Unlike `bevel_strength`, not capped at 1.0: it scales the edge's
+        // width and alpha, and a big panel legitimately wants a rim wider than
+        // the 1.5px a button face wears — especially once blurred, which
+        // spreads a fixed amount of ink thinner the softer it gets. Alpha
+        // saturates on its own in `bevel_edge_colors`.
+        self.bevel_edge_strength =
+            parse_helpers::get_f32_prop(props, "bevel_edge_strength").map(|s| s.max(0.0));
+        self.bevel_edge_blur =
+            parse_helpers::get_f32_prop(props, "bevel_edge_blur").unwrap_or(0.0).max(0.0);
+        self.bevel_edge_shadow = parse_helpers::get_f32_prop(props, "bevel_edge_shadow")
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
         // `border_gap = {x, width}` — reuses the 2-tuple point parser.
         self.border_gap =
             parse_helpers::get_point_prop(props, "border_gap").map(|p| (p.x, p.y));

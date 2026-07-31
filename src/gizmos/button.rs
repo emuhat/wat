@@ -1,13 +1,16 @@
 use crate::base::PropType;
 use crate::base::Resources;
 use crate::color::WatColor;
+use crate::helpers::bevel::{
+    bevel_edge_colors, bevel_fill_shader, draw_two_tone_edge, BEVEL_EDGE_WIDTH,
+};
 use crate::helpers::pressable::Pressable;
 use crate::node::WatNode;
 use crate::parse_helpers;
 use crate::parse_helpers::get_string_prop;
 use skia_safe::color_filters;
 use skia_safe::BlendMode;
-use skia_safe::{Color, MaskFilter, Matrix, Paint, Point, RRect, Rect, Shader, TileMode};
+use skia_safe::{Color, MaskFilter, Paint, Point, RRect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -16,40 +19,9 @@ use std::rc::Rc;
 // the historical `scalar = 0.6` argument once baked into LoadedSvg::from_file.
 const ICON_SCALE: f32 = 0.6;
 
-// --- bevel/depth tuning -----------------------------------------------------
-// How far the fill gradient pulls the base color toward white (top) and black
-// (bottom), at full strength. Kept low so the effect reads as sheen, not paint.
-const BEVEL_FILL_LIGHTEN: f32 = 0.12;
-const BEVEL_FILL_DARKEN: f32 = 0.14;
-// Alpha of the inner edge highlight (top-left) and shadow (bottom-right), at
-// full strength. The edge stroke fades through transparent in the middle.
-const BEVEL_EDGE_HIGHLIGHT_ALPHA: f32 = 95.0;
-const BEVEL_EDGE_SHADOW_ALPHA: f32 = 80.0;
-// Width of that inner edge stroke, in px, at full strength.
-const BEVEL_EDGE_WIDTH: f32 = 1.5;
-// Half-width of the blend ramp where the highlight fades into the shadow, as a
-// fraction of the full sweep (1.0 == 360°). ~0.07 ≈ 25° on each side of the two
-// diagonal corners — enough to soften the seam without eating the flat plateaus.
-const BEVEL_EDGE_BLEND: f32 = 0.07;
 // How far a sunk (pressed) button nudges its content down-right, in px. Kept at
 // 1px — the bevel invert does the heavy lifting; the nudge is a supporting cue.
 const BEVEL_SINK_NUDGE: f32 = 1.0;
-
-/// Move a color toward white by `amt` (0..1), preserving alpha.
-fn lighten(c: Color, amt: f32) -> Color {
-    let f = |ch: u8| (ch as f32 + (255.0 - ch as f32) * amt).round().clamp(0.0, 255.0) as u8;
-    Color::from_argb(c.a(), f(c.r()), f(c.g()), f(c.b()))
-}
-
-/// Move a color toward black by `amt` (0..1), preserving alpha.
-fn darken(c: Color, amt: f32) -> Color {
-    let f = |ch: u8| (ch as f32 * (1.0 - amt)).round().clamp(0.0, 255.0) as u8;
-    Color::from_argb(c.a(), f(c.r()), f(c.g()), f(c.b()))
-}
-
-fn with_alpha(c: Color, a: u8) -> Color {
-    Color::from_argb(a, c.r(), c.g(), c.b())
-}
 
 // Drop-shadow offset/blur, collapsed toward the surface when the button is
 // sunk. Fractions chosen so the shadow shrinks noticeably without vanishing.
@@ -66,97 +38,6 @@ fn shadow_params(off_x: f32, off_y: f32, blur: f32, sunk: bool) -> (f32, f32, f3
     } else {
         (off_x, off_y, blur)
     }
-}
-
-/// Vertical top-lighter/bottom-darker fill shader derived from `base`, scaled
-/// by `strength`. Alpha of `base` is preserved in both stops. When `invert` is
-/// set (button sunk) the gradient flips — top darker — so it reads as recessed.
-fn bevel_fill_shader(rect: &Rect, base: Color, strength: f32, invert: bool) -> Option<Shader> {
-    let light = lighten(base, BEVEL_FILL_LIGHTEN * strength);
-    let dark = darken(base, BEVEL_FILL_DARKEN * strength);
-    let (top, bottom) = if invert { (dark, light) } else { (light, dark) };
-    Shader::linear_gradient(
-        (
-            Point::new(rect.center_x(), rect.top()),
-            Point::new(rect.center_x(), rect.bottom()),
-        ),
-        &[top, bottom][..],
-        None,
-        TileMode::Clamp,
-        None,
-        None,
-    )
-}
-
-/// The two bevel-edge tones: `(top_left, bottom_right)`. Raised puts the light
-/// highlight on the top+left and the dark shadow on the bottom+right; `invert`
-/// (button sunk) swaps them so the shadow runs the whole top+left — recessed.
-fn bevel_edge_colors(strength: f32, invert: bool) -> (Color, Color) {
-    let hi = with_alpha(
-        Color::WHITE,
-        (BEVEL_EDGE_HIGHLIGHT_ALPHA * strength).round().clamp(0.0, 255.0) as u8,
-    );
-    let lo = with_alpha(
-        Color::BLACK,
-        (BEVEL_EDGE_SHADOW_ALPHA * strength).round().clamp(0.0, 255.0) as u8,
-    );
-    if invert {
-        (lo, hi)
-    } else {
-        (hi, lo)
-    }
-}
-
-/// Stroke a shape's outline as a two-tone bevel: `tl_color` across the top+left
-/// edges, `br_color` across the bottom+right, blended by a sweep (angular)
-/// gradient centered on `box_rect`. The two tones sit on flat plateaus and fade
-/// through each other over a short ramp at the top-right and bottom-left corners
-/// (the diagonal seams) rather than butting at a hard edge. The `draw` closure
-/// strokes the actual outline — an rrect or a circle — with the paint we hand
-/// it, so the same shader serves both shapes and follows rounded corners.
-///
-/// The sweep is anchored so its two seams fall on the box's real diagonal
-/// corners (top-right and bottom-left), not the geometric 45° direction — on an
-/// elongated rect those differ, and a fixed 45° would drift the seam partway
-/// along the long edge. We keep the stops fixed (seams at pos 0.25 and 0.75,
-/// which are always in range) and instead rotate the whole sweep by the corner
-/// angle `atan2(w, h)` about the center: 45° for a square/circle (unchanged),
-/// opening up as the box elongates so the plateaus still cover whole edges.
-///
-/// In the rotated frame pos 0 lands at the midpoint of the bottom+right
-/// (shadow) arc — equidistant from both corners — so the wrap at pos 0/1 shares
-/// the bottom-right tone and adds no seam of its own.
-fn draw_two_tone_edge(
-    canvas: &skia_safe::canvas::Canvas,
-    box_rect: &Rect,
-    stroke_width: f32,
-    tl_color: Color,
-    br_color: Color,
-    mut draw: impl FnMut(&skia_safe::canvas::Canvas, &Paint),
-) {
-    let center = Point::new(box_rect.center_x(), box_rect.center_y());
-    let corner_deg = box_rect.width().atan2(box_rect.height()).to_degrees();
-    let local_matrix = Matrix::rotate_deg_pivot(corner_deg, center);
-
-    let r = BEVEL_EDGE_BLEND;
-    let pos = [0.0, 0.25 - r, 0.25 + r, 0.75 - r, 0.75 + r, 1.0];
-    let colors = [br_color, br_color, tl_color, tl_color, br_color, br_color];
-    let shader = Shader::sweep_gradient(
-        center,
-        &colors[..],
-        &pos[..],
-        TileMode::Clamp,
-        None, // angles: full 360° sweep
-        None, // flags
-        Some(&local_matrix),
-    );
-
-    let mut paint = Paint::default();
-    paint.set_anti_alias(true);
-    paint.set_style(skia_safe::PaintStyle::Stroke);
-    paint.set_stroke_width(stroke_width);
-    paint.set_shader(shader);
-    draw(canvas, &paint);
 }
 
 enum ButtonShape {
@@ -404,8 +285,8 @@ impl ButtonGizmo {
                 inner_r * 2.0,
                 inner_r * 2.0,
             );
-            let (tl, br) = bevel_edge_colors(self.bevel_strength, sunk);
-            draw_two_tone_edge(canvas, &box_rect, ew, tl, br, |c, p| {
+            let (tl, br) = bevel_edge_colors(self.bevel_strength, 1.0, sunk);
+            draw_two_tone_edge(canvas, &box_rect, ew, None, tl, br, |c, p| {
                 c.draw_circle(center, inner_r, p);
             });
         }
@@ -483,8 +364,8 @@ impl ButtonGizmo {
             let inner = rect.with_inset((inset, inset));
             let r = (self.corner_radius - inset).max(0.0);
             let inner_rrect = RRect::new_rect_xy(inner, r, r);
-            let (tl, br) = bevel_edge_colors(self.bevel_strength, sunk);
-            draw_two_tone_edge(canvas, &inner, ew, tl, br, |c, p| {
+            let (tl, br) = bevel_edge_colors(self.bevel_strength, 1.0, sunk);
+            draw_two_tone_edge(canvas, &inner, ew, None, tl, br, |c, p| {
                 c.draw_rrect(inner_rrect, p);
             });
         }
