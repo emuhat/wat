@@ -134,6 +134,19 @@ impl Pressable {
         }
     }
 
+    /// `base` modulated by the press transition, or `None` when nothing should
+    /// be drawn (not pressed, or faded to fully transparent).
+    fn press_alpha(&self, base: u8) -> Option<u8> {
+        let alpha = if let Some(transition) = &self.transition {
+            ((transition.value() * base as f32).round() as u8).min(base)
+        } else if self.pressed {
+            base
+        } else {
+            return None;
+        };
+        (alpha > 0).then_some(alpha)
+    }
+
     /// Draw a press-flash overlay at the current transition value.
     /// `rect` is in the canvas's current coordinate space.
     /// `corner_radius` = 0 draws a plain rect; > 0 draws a rounded rect.
@@ -146,17 +159,9 @@ impl Pressable {
         corner_radius: f32,
         pressed_color: Color,
     ) {
-        let base_alpha = pressed_color.a();
-        let alpha = if let Some(transition) = &self.transition {
-            ((transition.value() * base_alpha as f32).round() as u8).min(base_alpha)
-        } else if self.pressed {
-            base_alpha
-        } else {
+        let Some(alpha) = self.press_alpha(pressed_color.a()) else {
             return;
         };
-        if alpha == 0 {
-            return;
-        }
         let color = Color::from_argb(alpha, pressed_color.r(), pressed_color.g(), pressed_color.b());
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
@@ -165,6 +170,38 @@ impl Pressable {
             canvas.draw_rrect(RRect::new_rect_xy(rect, corner_radius, corner_radius), &paint);
         } else {
             canvas.draw_rect(rect, &paint);
+        }
+    }
+
+    /// Same flash as [`Self::render_overlay`], but stroked around the shape
+    /// instead of filling it — for surfaces whose own content is opaque, where
+    /// a fill would either be painted over or would hide what was tapped.
+    /// The stroke is inset half its width so it lands just inside the outline
+    /// rather than straddling it.
+    pub fn render_outline_overlay(
+        &self,
+        canvas: &skia_safe::canvas::Canvas,
+        rect: &Rect,
+        corner_radius: f32,
+        pressed_color: Color,
+        stroke_width: f32,
+    ) {
+        let Some(alpha) = self.press_alpha(pressed_color.a()) else {
+            return;
+        };
+        let color = Color::from_argb(alpha, pressed_color.r(), pressed_color.g(), pressed_color.b());
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(skia_safe::PaintStyle::Stroke);
+        paint.set_stroke_width(stroke_width);
+        paint.set_color(color);
+        let inset = stroke_width * 0.5;
+        let inner = rect.with_inset((inset, inset));
+        if corner_radius > 0.0 {
+            let r = (corner_radius - inset).max(0.0);
+            canvas.draw_rrect(RRect::new_rect_xy(inner, r, r), &paint);
+        } else {
+            canvas.draw_rect(inner, &paint);
         }
     }
 }

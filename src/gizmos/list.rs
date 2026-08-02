@@ -1326,8 +1326,13 @@ impl ListGizmo {
             resources.index_from_font_key(get_string_prop(props, "primary_font"));
         self.secondary_font_index =
             resources.index_from_font_key(get_string_prop(props, "secondary_font"));
+        // A literal, not a palette name: the default has to hold for any host
+        // palette, and this one named an `action_secondary` that no app has
+        // ever defined — so every list omitting the prop logged an unknown-key
+        // error and silently took colour index 0. Neighbouring defaults here
+        // are literals for the same reason.
         self.header_bg_color = parse_helpers::get_color_prop(props, "header_bg_color", resources)
-            .unwrap_or_else(|| WatColor::from_name("action_secondary".to_string(), resources));
+            .unwrap_or_else(|| WatColor::from(Color::from_argb(255, 200, 200, 200)));
         self.header_text_color =
             parse_helpers::get_color_prop(props, "header_text_color", resources)
                 .unwrap_or_else(|| WatColor::from(Color::BLACK));

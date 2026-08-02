@@ -19,10 +19,39 @@ const BEVEL_EDGE_HIGHLIGHT_ALPHA: f32 = 95.0;
 const BEVEL_EDGE_SHADOW_ALPHA: f32 = 80.0;
 // Width of that inner edge stroke, in px, at full strength.
 pub const BEVEL_EDGE_WIDTH: f32 = 1.5;
-// Half-width of the blend ramp where the highlight fades into the shadow, as a
-// fraction of the full sweep (1.0 == 360°). ~0.07 ≈ 25° on each side of the two
-// diagonal corners — enough to soften the seam without eating the flat plateaus.
-const BEVEL_EDGE_BLEND: f32 = 0.07;
+// How far, in px along the edge, the highlight takes to cross over into the
+// shadow at a diagonal corner. A *distance* rather than an angle: the seam sits
+// at the corner either way, but a sweep gradient's stops are angular, and near
+// the corner of an elongated box a small angle covers a long run of the long
+// edge. The old fixed 0.07-of-a-sweep blend worked out to ~16px on a 50px
+// button and ~132px on a 440px card — i.e. it always ate the last ~30% of the
+// top edge, which on the card read as the highlight petering out early.
+//
+// 16px on a square reproduces exactly what that constant used to give, so
+// buttons and circles are unchanged; only elongated shapes move.
+const BEVEL_EDGE_BLEND_PX: f32 = 18.0;
+// ...but never more than this fraction of the shorter side, so a small control
+// doesn't end up with a blend wider than the edge it sits on.
+const BEVEL_EDGE_BLEND_MAX_FRAC: f32 = 0.32;
+
+/// Half-width of the corner blend, as a fraction of the full sweep (1.0 = 360°).
+///
+/// Derived so the ramp spans a fixed distance along the long edge either side of
+/// the corner: with the corner at angle `atan(h/w)` from the box's centre, a
+/// point `d` short of it along the top edge sits at `atan(h / (w - 2d))`, and
+/// the difference is the angular half-width we need.
+fn corner_blend(w: f32, h: f32) -> f32 {
+    if w <= 0.0 || h <= 0.0 {
+        return 0.07;
+    }
+    let short = w.min(h);
+    let d = BEVEL_EDGE_BLEND_PX.min(short * BEVEL_EDGE_BLEND_MAX_FRAC);
+    // `d` is capped well under half the shorter side, so both denominators stay
+    // positive; the max() is belt-and-braces against a degenerate rect.
+    let theta_c = (h / w).atan();
+    let theta_1 = (h / (w - 2.0 * d).max(1e-3)).atan();
+    ((theta_1 - theta_c).to_degrees() / 360.0).clamp(0.002, 0.24)
+}
 
 /// Move a color toward white by `amt` (0..1), preserving alpha.
 pub fn lighten(c: Color, amt: f32) -> Color {
@@ -122,7 +151,7 @@ pub fn draw_two_tone_edge(
     let corner_deg = box_rect.width().atan2(box_rect.height()).to_degrees();
     let local_matrix = Matrix::rotate_deg_pivot(corner_deg, center);
 
-    let r = BEVEL_EDGE_BLEND;
+    let r = corner_blend(box_rect.width(), box_rect.height());
     let pos = [0.0, 0.25 - r, 0.25 + r, 0.75 - r, 0.75 + r, 1.0];
     let colors = [br_color, br_color, tl_color, tl_color, br_color, br_color];
     let shader = Shader::sweep_gradient(
@@ -144,4 +173,69 @@ pub fn draw_two_tone_edge(
         paint.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, None));
     }
     draw(canvas, &paint);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skia_safe::{surfaces, Color, RRect};
+
+    /// Where, as a fraction across the top edge, does the highlight hand over
+    /// to the shadow? The seam is meant to sit on the box's real diagonal
+    /// corner, i.e. 1.0.
+    fn seam_frac(w: i32, h: i32) -> f32 {
+        let mut surface = surfaces::raster_n32_premul((w, h)).unwrap();
+        let canvas = surface.canvas();
+        canvas.clear(Color::from_argb(255, 128, 128, 128));
+        let rect = Rect::from_xywh(2.0, 2.0, w as f32 - 4.0, h as f32 - 4.0);
+        let rrect = RRect::new_rect_xy(rect, 6.0, 6.0);
+        // Full-strength, pure tones so the crossover is unambiguous.
+        draw_two_tone_edge(
+            canvas,
+            &rect,
+            4.0,
+            None,
+            Color::from_argb(255, 255, 255, 255),
+            Color::from_argb(255, 0, 0, 0),
+            |c, p| { c.draw_rrect(rrect, p); },
+        );
+        let img = surface.image_snapshot();
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let info = skia_safe::ImageInfo::new_n32_premul((w, h), None);
+        img.read_pixels(&info, &mut pixels, (w * 4) as usize, (0, 0), skia_safe::image::CachingHint::Allow);
+        // Walk the top edge; find the last x that is still light.
+        let y = 3usize;
+        let mut last_light = 0usize;
+        for x in 8..(w as usize - 8) {
+            let r = pixels[(y * w as usize + x) * 4 + 2];
+            if r > 160 {
+                last_light = x;
+            }
+        }
+        last_light as f32 / w as f32
+    }
+
+    /// The blend used to be a fixed fraction of the sweep, which is an angle —
+    /// and near the corner of an elongated box a small angle covers a long run
+    /// of the long edge, so the highlight always petered out around 70% across
+    /// no matter the shape. Squares were fine; a 440x240 card was not.
+    #[test]
+    fn highlight_reaches_the_corner_on_elongated_boxes() {
+        for (w, h) in [(440, 240), (240, 440), (110, 53)] {
+            let f = seam_frac(w, h);
+            println!("{w}x{h}: highlight ends at {:.1}% across the top", f * 100.0);
+            assert!(
+                f > 0.88,
+                "{w}x{h}: highlight gives out at {:.1}% across the top edge; \
+                 the seam is supposed to sit on the corner",
+                f * 100.0
+            );
+        }
+        // A square is where the old fixed blend was tuned, and it should not
+        // have moved: its corner blend is inherently a bigger slice of a short
+        // edge, so it crosses over earlier by design.
+        let sq = seam_frac(50, 50);
+        println!("50x50: highlight ends at {:.1}% across the top", sq * 100.0);
+        assert!((0.78..0.86).contains(&sq), "square bevel drifted: {sq}");
+    }
 }

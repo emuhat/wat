@@ -62,11 +62,24 @@ fn subtree_bounds(nodevec: &Vec<WatNode>, idx: usize) -> Rect {
     bounds
 }
 
+/// How a frame shows its press feedback.
+#[derive(PartialEq)]
+enum PressStyle {
+    /// Flash the whole area, under the children. The default, and right for a
+    /// frame whose content doesn't cover it.
+    Fill,
+    /// Stroke the outline, over the children. What a frame with an opaque
+    /// child needs — a fill there is simply painted over by that child.
+    Border,
+}
+
 pub struct FrameGizmo {
     pub alpha: Option<f32>,
     pub enabled: bool,
     pressed_color: WatColor,
     corner_radius: f32,
+    press_style: PressStyle,
+    press_border_width: f32,
     pub pressable: Pressable,
 }
 
@@ -118,8 +131,9 @@ impl FrameGizmo {
         // Press-flash overlay sits between the frame's own background
         // (render_bg / background_gradient) and its children, so content
         // (text, icons, images) remains fully visible on top of the flash.
-        if self.pressable.has_handler() || self.pressable.transition.is_some() {
-            let local_rect = Rect::from_xywh(0.0, 0.0, rect.width(), rect.height());
+        let shows_press = self.pressable.has_handler() || self.pressable.transition.is_some();
+        let local_rect = Rect::from_xywh(0.0, 0.0, rect.width(), rect.height());
+        if shows_press && self.press_style == PressStyle::Fill {
             let pressed_color = self.pressed_color.resolve(resources);
             self.pressable.render_overlay(canvas, &local_rect, self.corner_radius, pressed_color);
         }
@@ -128,6 +142,20 @@ impl FrameGizmo {
             nodevec[*cindex]
                 .gizmo_node
                 .render(&nodevec, *cindex, canvas, resources);
+        }
+
+        // The border style has to come after the children: a frame picks it
+        // precisely because something opaque inside it would otherwise cover
+        // the flash.
+        if shows_press && self.press_style == PressStyle::Border {
+            let pressed_color = self.pressed_color.resolve(resources);
+            self.pressable.render_outline_overlay(
+                canvas,
+                &local_rect,
+                self.corner_radius,
+                pressed_color,
+                self.press_border_width,
+            );
         }
 
         canvas.restore();
@@ -216,6 +244,8 @@ impl FrameGizmo {
             enabled: true,
             pressed_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
             corner_radius: 0.0,
+            press_style: PressStyle::Fill,
+            press_border_width: 3.0,
             pressable: Pressable::new(),
         }
     }
@@ -229,6 +259,12 @@ impl FrameGizmo {
         self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
             .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(0.0);
+        self.press_style = match parse_helpers::get_string_prop(props, "press_style").as_deref() {
+            Some("border") => PressStyle::Border,
+            _ => PressStyle::Fill,
+        };
+        self.press_border_width =
+            parse_helpers::get_f32_prop(props, "press_border_width").unwrap_or(3.0);
     }
 
     pub fn from_parsed(

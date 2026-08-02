@@ -200,8 +200,20 @@ impl WatNode {
         }
         if let Some(grad) = &self.background_gradient {
             let rect = &self.rect;
-            let pt0 = grad.point0.unwrap_or_else(|| Point::new(rect.left(), rect.top()));
-            let pt1 = grad.point1.unwrap_or_else(|| Point::new(rect.left(), rect.bottom()));
+            // Endpoints are relative to the node's own top-left, not to the
+            // coordinate space its rect lives in. Taken raw they describe a
+            // ramp somewhere else entirely for any node not at the origin —
+            // the scene bar sits at y=710, so its `{0,0}..{0,100}` finished
+            // 610px above the bar and painted it a flat `color1`. Omitting
+            // both still means top-to-bottom of the rect.
+            let pt0 = grad
+                .point0
+                .map(|p| Point::new(rect.left() + p.x, rect.top() + p.y))
+                .unwrap_or_else(|| Point::new(rect.left(), rect.top()));
+            let pt1 = grad
+                .point1
+                .map(|p| Point::new(rect.left() + p.x, rect.top() + p.y))
+                .unwrap_or_else(|| Point::new(rect.left(), rect.bottom()));
             let colors = [grad.color0.resolve(resources), grad.color1.resolve(resources)];
             if let Some(shader) = Shader::linear_gradient(
                 (pt0, pt1),
