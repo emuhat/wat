@@ -23,6 +23,10 @@ const GLOW_SIGMA: f32 = 4.0;
 pub struct IconGizmo {
     pub icon: Option<String>,
     tint_color: Option<WatColor>,
+    /// Applied only when `tint_color` is unset — see `wat::color::wash_matrix`.
+    /// A prop like any other colour, so a node can opt out with a transparent
+    /// value even where the palette asks for a wash.
+    wash_color: WatColor,
     glow_color: Option<WatColor>,
     glow_sigma: f32,
 }
@@ -52,14 +56,21 @@ impl IconGizmo {
         let x = rect.left() + pad_x;
         let y = rect.top() + pad_y;
 
-        let tint_paint = self.tint_color.as_ref().map(|tint| {
-            let mut paint = Paint::default();
-            paint.set_color_filter(color_filters::blend(
-                tint.resolve(resources),
-                BlendMode::SrcIn,
-            ));
-            paint
-        });
+        // A tinted icon is already wearing a palette colour, so it is left
+        // alone. An *untinted* one is drawing its own colours — an emoji, in
+        // practice — which makes it foreign artwork in the same sense an album
+        // cover is, and it gets the same wash. See `wat::color::wash_matrix`.
+        let tint_paint = match self.tint_color.as_ref() {
+            Some(tint) => {
+                let mut paint = Paint::default();
+                paint.set_color_filter(color_filters::blend(
+                    tint.resolve(resources),
+                    BlendMode::SrcIn,
+                ));
+                Some(paint)
+            }
+            None => crate::color::wash_paint_for(self.wash_color.resolve(resources)),
+        };
 
         match &self.glow_color {
             Some(glow) => {
@@ -82,6 +93,7 @@ impl IconGizmo {
         Self {
             icon: None,
             tint_color: None,
+            wash_color: WatColor::from(skia_safe::Color::TRANSPARENT),
             glow_color: None,
             glow_sigma: GLOW_SIGMA,
         }
@@ -93,6 +105,10 @@ impl IconGizmo {
         resources: &Resources,
     ) {
         self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources);
+        self.wash_color = parse_helpers::get_color_prop(props, "wash_color", resources)
+            .unwrap_or_else(|| {
+                WatColor::themed(crate::color::roles::COVER_WASH, skia_safe::Color::TRANSPARENT, resources)
+            });
         self.glow_color = parse_helpers::get_color_prop(props, "glow_color", resources);
         self.glow_sigma = get_f32_prop(props, "glow_sigma").unwrap_or(GLOW_SIGMA);
         self.icon = get_string_prop(props, "icon");

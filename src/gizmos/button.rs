@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::helpers::bevel::{
     bevel_edge_colors, bevel_fill_shader, draw_two_tone_edge, BEVEL_EDGE_WIDTH,
 };
@@ -22,6 +22,9 @@ const ICON_SCALE: f32 = 0.6;
 // How far a sunk (pressed) button nudges its content down-right, in px. Kept at
 // 1px — the bevel invert does the heavy lifting; the nudge is a supporting cue.
 const BEVEL_SINK_NUDGE: f32 = 1.0;
+
+// Space between an icon and the text it labels, when a button carries both.
+const ICON_TEXT_GAP: f32 = 10.0;
 
 // Drop-shadow offset/blur, collapsed toward the surface when the button is
 // sunk. Fractions chosen so the shadow shrinks noticeably without vanishing.
@@ -59,6 +62,14 @@ pub struct ButtonGizmo {
     pub navline: bool,
     tint_color: WatColor,
     icon_tinted: bool,
+    /// Applied only when `icon_tinted` is false — see `wat::color::wash_matrix`.
+    wash_color: WatColor,
+    /// Silhouette shadow behind the icon, shaped by the glyph's own alpha.
+    /// Distinct from `shadow_color`, which shadows the button's *shape* and
+    /// so does nothing for a button with no fill. Transparent = off.
+    icon_shadow_color: WatColor,
+    icon_shadow_offset: (f32, f32),
+    icon_shadow_blur: f32,
     shape: ButtonShape,
     /// Optional SVG icon path. Resolved through `Resources::svg_cache` at
     /// render time — the gizmo never holds the decoded image itself, so
@@ -103,6 +114,10 @@ impl ButtonGizmo {
             navline: false,
             tint_color: WatColor::from(Color::WHITE),
             icon_tinted: true,
+            wash_color: WatColor::from(Color::TRANSPARENT),
+            icon_shadow_color: WatColor::from(Color::TRANSPARENT),
+            icon_shadow_offset: (0.0, 1.0),
+            icon_shadow_blur: 2.0,
             shape: ButtonShape::RoundedRect,
             icon: None,
             shadow_offset_x: 0.0,
@@ -131,17 +146,30 @@ impl ButtonGizmo {
     ) {
         self.text = get_string_prop(props, "text");
         self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+            .unwrap_or_else(|| WatColor::themed(roles::INK, Color::BLACK, resources));
         self.text_size = parse_helpers::get_f32_prop(props, "text_size").unwrap_or(24.0);
         self.font_index = resources.index_from_font_key(get_string_prop(props, "font"));
         self.navline = parse_helpers::get_bool_prop(props, "navline").unwrap_or(false);
         self.active_color = parse_helpers::get_color_prop(props, "active_color", resources);
         self.navline_color = parse_helpers::get_color_prop(props, "navline_color", resources);
+        // Ink, not white: an icon tint defaulting to white is invisible on every
+        // light palette, which is why hosts ended up overriding it everywhere.
         self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+            .unwrap_or_else(|| WatColor::themed(roles::INK, Color::WHITE, resources));
         self.icon_tinted = parse_helpers::get_bool_prop(props, "icon_tinted").unwrap_or(true);
+        self.wash_color = parse_helpers::get_color_prop(props, "wash_color", resources)
+            .unwrap_or_else(|| WatColor::themed(roles::COVER_WASH, Color::TRANSPARENT, resources));
+        self.icon_shadow_color = parse_helpers::get_color_prop(props, "icon_shadow_color", resources)
+            .unwrap_or_else(|| WatColor::from(Color::TRANSPARENT));
+        self.icon_shadow_offset = (
+            parse_helpers::get_f32_prop(props, "icon_shadow_offset_x").unwrap_or(0.0),
+            parse_helpers::get_f32_prop(props, "icon_shadow_offset_y").unwrap_or(1.0),
+        );
+        self.icon_shadow_blur = parse_helpers::get_f32_prop(props, "icon_shadow_blur").unwrap_or(2.0);
         self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+            .unwrap_or_else(|| {
+                WatColor::themed(roles::SHADOW, Color::from_argb(128, 0, 0, 0), resources)
+            });
         self.active = parse_helpers::get_bool_prop(props, "active").unwrap_or(true);
         self.enabled = parse_helpers::get_bool_prop(props, "enabled").unwrap_or(true);
         self.visible = parse_helpers::get_bool_prop(props, "visible").unwrap_or(true);
@@ -151,7 +179,18 @@ impl ButtonGizmo {
             parse_helpers::get_f32_prop(props, "shadow_blur_radius").unwrap_or(4.0);
         self.shadow = parse_helpers::get_bool_prop(props, "shadow").unwrap_or(false);
         self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
-            .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
+            .unwrap_or_else(|| {
+                // Optional lookup with a transparent fallback. The loud
+                // `from_name` used to be here, which returns colour index 0 for
+                // a palette that does not define this name — a real colour,
+                // painted as a press tint, plus an error line every parse.
+                // Drawing nothing is the correct failure.
+                WatColor::themed(
+                    roles::ACCENT_PRESSED,
+                    Color::from_argb(0, 0, 0, 0),
+                    resources,
+                )
+            });
         self.border_color = parse_helpers::get_color_prop(props, "border_color", resources)
             .or_else(|| parse_helpers::get_color_prop(props, "stroke_color", resources));
         self.active_border_color = parse_helpers::get_color_prop(props, "active_border_color", resources);
@@ -403,6 +442,53 @@ impl ButtonGizmo {
         }
     }
 
+    /// Draw the icon, with a silhouette shadow behind it when one is set.
+    fn draw_icon(
+        &self,
+        canvas: &skia_safe::canvas::Canvas,
+        svg: &crate::helpers::svg::LoadedSvg,
+        x: f32,
+        y: f32,
+        paint: Option<&Paint>,
+        resources: &Resources,
+    ) {
+        let shadow = self.icon_shadow_color.resolve(resources);
+        if shadow.a() > 0 {
+            svg.draw_with_shadow(
+                canvas, x, y, shadow, self.icon_shadow_offset, self.icon_shadow_blur, paint,
+            );
+        } else {
+            svg.draw_with_tint(canvas, x, y, paint);
+        }
+    }
+
+    /// Shaped width of this button's label, or `None` when it has no text.
+    ///
+    /// Owns its font handling rather than sharing the render path's, because
+    /// the fallback typeface is a local: returning only the measurement keeps
+    /// it from escaping. Shaping goes through the cache, so measuring here and
+    /// drawing later does not shape twice.
+    fn shaped_text_width(&self, resources: &Resources) -> Option<f32> {
+        let text = self.text.as_ref()?;
+        let owned_font;
+        let font_ref = match self.font_index {
+            Some(font_index) => resources.get_font_from_index(font_index),
+            None => {
+                owned_font = crate::base::default_bold_font(self.text_size);
+                &owned_font
+            }
+        };
+        Some(resources.shape_text(font_ref, text).width)
+    }
+
+    /// Retint the icon. Takes a `WatColor` rather than a resolved `Color` so
+    /// an indexed one keeps following palette switches — a button built by a
+    /// parent gizmo (see `ListGizmo`'s header back/home pair) has no props of
+    /// its own to carry the binding.
+    pub fn set_tint_color(&mut self, color: WatColor) {
+        self.tint_color = color;
+    }
+
     pub fn set_on_pressed<F>(&mut self, f: F)
     where
         F: FnMut() + 'static,
@@ -453,34 +539,48 @@ impl ButtonGizmo {
             canvas.translate((BEVEL_SINK_NUDGE, BEVEL_SINK_NUDGE));
         }
 
-        if let Some(path) = self.icon.as_deref() {
+        // Icon and text each centre themselves when they are alone. Together
+        // they centre as one group — icon, gap, text — which is why the icon
+        // has to resolve before anything is placed: its measured width feeds
+        // the group's offset.
+        let icon_svg = self.icon.as_deref().and_then(|path| {
             let tw = (rect.width() * self.icon_scale) as u32;
             let th = (rect.height() * self.icon_scale) as u32;
-            if tw > 0 && th > 0 {
-                if let Some(svg) = resources.svg_cache.borrow_mut().get(path, tw, th) {
-                    let pad_x = ((rect.width() - svg.width) / 2.0).floor();
-                    let pad_y = ((rect.height() - svg.height) / 2.0).floor();
-                    if self.icon_tinted {
-                        let mut paint = Paint::default();
-                        paint.set_color_filter(color_filters::blend(
-                            self.tint_color.resolve(&resources),
-                            BlendMode::SrcIn,
-                        ));
-                        svg.draw_with_tint(
-                            canvas,
-                            rect.left() + pad_x,
-                            rect.top() + pad_y,
-                            Some(&paint),
-                        );
-                    } else {
-                        svg.draw_with_tint(
-                            canvas,
-                            rect.left() + pad_x,
-                            rect.top() + pad_y,
-                            None,
-                        );
-                    }
-                }
+            if tw == 0 || th == 0 {
+                return None;
+            }
+            resources.svg_cache.borrow_mut().get(path, tw, th)
+        });
+        let text_width = self.shaped_text_width(resources);
+        let group_gap = match (&icon_svg, text_width) {
+            (Some(_), Some(_)) => ICON_TEXT_GAP,
+            _ => 0.0,
+        };
+        let icon_width = icon_svg.as_ref().map_or(0.0, |s| s.width);
+        let group_left = rect.left()
+            + ((rect.width() - (icon_width + group_gap + text_width.unwrap_or(0.0))) / 2.0).floor();
+
+        if let Some(svg) = &icon_svg {
+            let pad_x = if text_width.is_some() {
+                group_left - rect.left()
+            } else {
+                ((rect.width() - svg.width) / 2.0).floor()
+            };
+            let pad_y = ((rect.height() - svg.height) / 2.0).floor();
+            if self.icon_tinted {
+                let mut paint = Paint::default();
+                paint.set_color_filter(color_filters::blend(
+                    self.tint_color.resolve(&resources),
+                    BlendMode::SrcIn,
+                ));
+                self.draw_icon(canvas, svg, rect.left() + pad_x, rect.top() + pad_y,
+                               Some(&paint), &resources);
+            } else {
+                // Untinted means the SVG paints its own colours — an emoji.
+                // Foreign artwork, so it takes the palette's wash like a cover.
+                let wash = crate::color::wash_paint_for(self.wash_color.resolve(&resources));
+                self.draw_icon(canvas, svg, rect.left() + pad_x, rect.top() + pad_y,
+                               wash.as_ref(), &resources);
             }
         }
 
@@ -521,7 +621,12 @@ impl ButtonGizmo {
             text_paint.set_color(self.text_color.resolve(&resources));
 
             let shaped = resources.shape_text(font_ref, text);
-            let x = rect.left() + (rect.width() - shaped.width) / 2.0;
+            // Sits after the icon when there is one; otherwise centred alone.
+            let x = if icon_svg.is_some() {
+                group_left + icon_width + group_gap
+            } else {
+                rect.left() + (rect.width() - shaped.width) / 2.0
+            };
             let y = rect.top() + (rect.height() + shaped.bounds.height()) / 2.0;
 
             if let Some(blob) = &shaped.blob {

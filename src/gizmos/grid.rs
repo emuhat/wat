@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::helpers::scroll::{self, ScrollController, SelectionVisual};
 use crate::node::WatNode;
 use crate::parse_helpers;
@@ -120,6 +120,12 @@ impl GridGizmo {
         }
     }
 
+    /// The grid's fill. Exposed for tests and for hosts that want to match a
+    /// sibling surface to it.
+    pub fn background_color(&self) -> WatColor {
+        self.background_color
+    }
+
     pub fn apply_props(
         &mut self,
         props: &HashMap<String, PropType>,
@@ -134,7 +140,7 @@ impl GridGizmo {
         self.padding = parse_helpers::get_f32_prop(props, "padding").unwrap_or(10.0);
         self.forced_columns = parse_helpers::get_usize_prop(props, "columns").filter(|n| *n > 0);
         self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+            .unwrap_or_else(|| WatColor::themed(roles::SURFACE, Color::WHITE, resources));
         self.stroke_color = parse_helpers::get_color_prop(props, "stroke_color", resources);
         self.stroke_width = parse_helpers::get_f32_prop(props, "stroke_width").unwrap_or(1.0);
         self.tile_base = parse_helpers::get_color_prop(props, "tile_base", resources);

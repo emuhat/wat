@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::node::WatNode;
 use crate::parse_helpers;
 use crate::parse_helpers::get_string_prop;
@@ -51,6 +51,11 @@ impl CheckboxGizmo {
     /// Apply immutable prop fields. Preserves runtime state: `checked`,
     /// `pressed`, `on_toggled`. The `checked` prop seeds the initial value
     /// only once (guarded by `initialized`).
+    /// The label ink. Exposed for tests and for hosts matching sibling text.
+    pub fn text_color(&self) -> WatColor {
+        self.text_color
+    }
+
     pub fn apply_props(&mut self, props: &HashMap<String, PropType>, resources: &Resources) {
         if !self.initialized {
             self.checked = parse_helpers::get_bool_prop(props, "checked").unwrap_or(false);
@@ -59,13 +64,18 @@ impl CheckboxGizmo {
 
         self.text = get_string_prop(props, "text");
         self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+            .unwrap_or_else(|| WatColor::themed(roles::INK, Color::BLACK, resources));
         self.text_size = parse_helpers::get_f32_prop(props, "text_size").unwrap_or(24.0);
         self.font_index = resources.index_from_font_key(get_string_prop(props, "font"));
+        // The box is the checked fill and the unchecked stroke, so it takes the
+        // accent; the tick sits on top of that fill and so inverts to the
+        // surface, the same relationship `pressed_text_color` has on a list.
         self.box_color = parse_helpers::get_color_prop(props, "box_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::from_argb(255, 90, 90, 90)));
+            .unwrap_or_else(|| {
+                WatColor::themed(roles::ACCENT, Color::from_argb(255, 90, 90, 90), resources)
+            });
         self.check_color = parse_helpers::get_color_prop(props, "check_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+            .unwrap_or_else(|| WatColor::themed(roles::SURFACE, Color::WHITE, resources));
     }
 
     pub fn from_parsed(

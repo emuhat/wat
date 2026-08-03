@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::helpers::marquee::{marquee_offset, MarqueeConfig};
 use crate::node::WatNode;
 use crate::parse_helpers;
@@ -175,7 +175,7 @@ impl LabelGizmo {
     ) {
         self.text = parse_helpers::get_string_prop(props, "text");
         self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+            .unwrap_or_else(|| WatColor::themed(roles::INK, Color::BLACK, resources));
         self.font_index = resources.index_from_font_key(parse_helpers::get_string_prop(props, "font"));
         self.halign = parse_helpers::get_f32_prop(props, "halign").unwrap_or(0.0);
         self.valign = parse_helpers::get_f32_prop(props, "valign").unwrap_or(0.0);

@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::node::WatNode;
 use crate::parse_helpers;
 use skia_safe::PaintStyle;
@@ -82,6 +82,8 @@ pub struct ImageGizmo {
     image: Option<skia_safe::Image>,
     shadow_color: WatColor,
     empty_stroke_color: WatColor,
+    /// Composited over the artwork; alpha carries the strength.
+    wash_color: WatColor,
     target_width: f32,
     target_height: f32,
     corner_radius: f32,
@@ -133,9 +135,17 @@ impl ImageGizmo {
             // Actual artwork, clipped to the rounded rect.
             let mut img_paint = Paint::default();
             img_paint.set_anti_alias(true);
+
+            // Cover treatment: see `wat::color::wash_matrix`. A colour filter
+            // rather than a fill over the top, so a cover with transparency
+            // keeps it instead of gaining a wash-coloured tile.
+            if let Some(m) = crate::color::wash_matrix(self.wash_color.resolve(&resources)) {
+                img_paint.set_color_filter(skia_safe::color_filters::matrix_row_major(&m, None));
+            }
             canvas.save();
             canvas.clip_rrect(rrect, ClipOp::Intersect, true);
             canvas.draw_image_rect_with_sampling_options(image, None, dst, sampling, &img_paint);
+
             canvas.restore();
         } else {
             // Outline (stroke) on top
@@ -219,6 +229,7 @@ impl ImageGizmo {
             target_height: 128.0,
             shadow_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
             empty_stroke_color: WatColor::from(Color::from_argb(128, 0, 0, 0)),
+            wash_color: WatColor::from(Color::from_argb(0, 0, 0, 0)),
             corner_radius: 15.0,
         }
     }
@@ -238,10 +249,23 @@ impl ImageGizmo {
             self.target_height = 128.0;
         }
         self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+            .unwrap_or_else(|| {
+                WatColor::themed(roles::SHADOW, Color::from_argb(128, 0, 0, 0), resources)
+            });
+        // The placeholder outline shown before an image loads: secondary ink,
+        // since it is chrome rather than content.
         self.empty_stroke_color =
             parse_helpers::get_color_prop(props, "empty_stroke_color", resources)
-                .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+                .unwrap_or_else(|| {
+                    WatColor::themed(roles::DIM, Color::from_argb(128, 0, 0, 0), resources)
+                });
+        // Defaults to the palette's `cover_wash`, transparent where a palette
+        // does not name one — so a light theme is untouched and a dark theme
+        // dims its artwork without either being wired up per image.
+        self.wash_color = parse_helpers::get_color_prop(props, "wash_color", resources)
+            .unwrap_or_else(|| {
+                WatColor::themed(roles::COVER_WASH, Color::from_argb(0, 0, 0, 0), resources)
+            });
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(15.0);
     }
 

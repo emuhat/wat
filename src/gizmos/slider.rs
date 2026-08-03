@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::helpers::smoother::{Smoother, SmootherConfig};
 use crate::node::WatNode;
 use crate::parse_helpers;
@@ -447,23 +447,30 @@ impl SliderGizmo {
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) {
+        // Defaults come from the palette's conventional roles rather than the
+        // primary-colour literals these used to carry. Those literals were not
+        // placeholders in practice: the ten EQ band sliders declare no props at
+        // all, so a red track with a blue knob was what actually shipped on
+        // that page, in every theme.
         self.bar_fill_color = parse_helpers::get_color_prop(props, "bar_fill_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::GREEN));
+            .unwrap_or_else(|| WatColor::themed(roles::DIM, Color::GREEN, resources));
         self.bar_elapsed_color = parse_helpers::get_color_prop(props, "bar_elapsed_color", resources);
         self.bar_stroke_color = parse_helpers::get_color_prop(props, "bar_stroke_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::RED));
+            .unwrap_or_else(|| WatColor::themed(roles::DIM, Color::RED, resources));
         self.show_knob = parse_helpers::get_bool_prop(props, "show_knob").unwrap_or(true);
         self.knob_fill_color = parse_helpers::get_color_prop(props, "knob_fill_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::BLUE));
+            .unwrap_or_else(|| WatColor::themed(roles::ACCENT, Color::BLUE, resources));
         self.knob_stroke_color =
             parse_helpers::get_color_prop(props, "knob_stroke_color", resources)
-                .unwrap_or_else(|| WatColor::from(Color::BLUE));
+                .unwrap_or_else(|| WatColor::themed(roles::KNOB_EDGE, Color::BLUE, resources));
         self.knob_pressed_fill_color =
             parse_helpers::get_color_prop(props, "knob_pressed_fill_color", resources)
-                .unwrap_or_else(|| WatColor::from(Color::BLUE));
+                .unwrap_or_else(|| {
+                    WatColor::themed(roles::ACCENT_PRESSED, Color::BLUE, resources)
+                });
         self.knob_pressed_stroke_color =
             parse_helpers::get_color_prop(props, "knob_pressed_stroke_color", resources)
-                .unwrap_or_else(|| WatColor::from(Color::BLUE));
+                .unwrap_or_else(|| WatColor::themed(roles::KNOB_EDGE, Color::BLUE, resources));
         self.knob_radius = parse_helpers::get_f32_prop(props, "knob_radius").unwrap_or(15.0);
         self.knob_stroke_width =
             parse_helpers::get_f32_prop(props, "knob_stroke_width").unwrap_or(2.0);
@@ -472,7 +479,9 @@ impl SliderGizmo {
         self.shadow_blur_radius =
             parse_helpers::get_f32_prop(props, "shadow_blur_radius").unwrap_or(4.0);
         self.shadow_color = parse_helpers::get_color_prop(props, "shadow_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::from_argb(128, 0, 0, 0)));
+            .unwrap_or_else(|| {
+                WatColor::themed(roles::SHADOW, Color::from_argb(128, 0, 0, 0), resources)
+            });
     }
 
     pub fn from_parsed(

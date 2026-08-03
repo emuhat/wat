@@ -1,6 +1,6 @@
 use crate::base::PropType;
 use crate::base::Resources;
-use crate::color::WatColor;
+use crate::color::{roles, WatColor};
 use crate::helpers::pressable::Pressable;
 use crate::node::WatNode;
 use crate::parse_helpers;
@@ -257,7 +257,18 @@ impl FrameGizmo {
     ) {
         self.alpha = parse_helpers::get_f32_prop(props, "alpha");
         self.pressed_color = parse_helpers::get_color_prop(props, "pressed_color", resources)
-            .unwrap_or_else(|| WatColor::from_name("action_pressed".to_string(), resources));
+            .unwrap_or_else(|| {
+                // Optional lookup with a transparent fallback. The loud
+                // `from_name` used to be here, which returns colour index 0 for
+                // a palette that does not define this name — a real colour,
+                // painted as a press tint, plus an error line every parse.
+                // Drawing nothing is the correct failure.
+                WatColor::themed(
+                    roles::ACCENT_PRESSED,
+                    Color::from_argb(0, 0, 0, 0),
+                    resources,
+                )
+            });
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(0.0);
         self.press_style = match parse_helpers::get_string_prop(props, "press_style").as_deref() {
             Some("border") => PressStyle::Border,

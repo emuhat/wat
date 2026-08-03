@@ -1,4 +1,7 @@
-use crate::base::{ColorsConfigItem, ConfigItem, FontConfigItem, PackConfigItem, PropType, Resources};
+use crate::base::{
+    ColorsConfigItem, ConfigItem, FontConfigItem, PackConfigItem, PalettesConfigItem, PropType,
+    Resources,
+};
 use crate::bundle::WatBundle;
 use crate::gizmo::Gizmo;
 use crate::node::{Direction, WatNode};
@@ -535,6 +538,36 @@ fn build_resources(tbl: &LuaTable) -> Result<Resources, String> {
             }
         }
         configs.push(Box::new(ConfigItem::Colors(ColorsConfigItem::from_parsed(&props))));
+    }
+
+    // Parse palettes: an *array* of { name = "...", colors = { ... } }, so the
+    // author's ordering survives (a keyed table would arrive in `pairs()`
+    // order, which is exactly what a host cycling through them must not use).
+    // Each entry is a complete alternate for the `colors` table above.
+    if let Ok(palettes_tbl) = tbl.get::<LuaTable>("palettes") {
+        let mut palettes = Vec::new();
+        for entry in palettes_tbl.sequence_values::<LuaTable>() {
+            let entry = entry.map_err(|e| format!("Failed to read palettes: {e}"))?;
+            let name: String = entry
+                .get("name")
+                .map_err(|e| format!("palette entry is missing `name`: {e}"))?;
+            let colors_tbl: LuaTable = entry
+                .get("colors")
+                .map_err(|e| format!("palette '{name}' is missing `colors`: {e}"))?;
+
+            let mut props = HashMap::new();
+            let pairs: Vec<(String, LuaValue)> = colors_tbl
+                .pairs::<String, LuaValue>()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read palette '{name}': {e}"))?;
+            for (key, value) in pairs {
+                if let Some(prop) = lua_value_to_prop(&value) {
+                    props.insert(key, prop);
+                }
+            }
+            palettes.push((name, ColorsConfigItem::from_parsed(&props)));
+        }
+        configs.push(Box::new(ConfigItem::Palettes(PalettesConfigItem { palettes })));
     }
 
     // Parse packs table: { main_nav_button = { navline = true, ... }, ... }
@@ -1358,5 +1391,376 @@ end
         assert!(bundle.find_node_by_id("b").is_none(), "new node not installed");
         assert_eq!(root_ptr, frame_ptr(&bundle, "root"), "live gizmos untouched");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    /// Two palettes over the same three names, plus a `colors` binding that
+    /// aliases one of them. `b` deliberately declares the names in a different
+    /// order from `a` to exercise the point of the whole exercise: index
+    /// assignment must come from the sorted master map, not from `pairs()`.
+    const SRC: &str = r##"
+        local a = { alpha = "#010203ff", beta = "#040506ff", gamma = "#070809ff" }
+        local b = { gamma = "#171819ff", alpha = "#111213ff", beta = "#141516ff" }
+        return wat {
+            colors = a,
+            palettes = {
+                { name = "a", colors = a },
+                { name = "b", colors = b },
+            },
+            frame { id = "root", rect = {0, 0, 1, 1} },
+        }
+    "##;
+
+    fn resources(src: &str) -> Resources {
+        let lua = Lua::new();
+        setup_lua(&lua, "test.lua").expect("setup");
+        let value: LuaValue = lua.load(src).set_name("test.lua").eval().expect("eval");
+        let tbl = match &value {
+            LuaValue::Table(t) => t.clone(),
+            _ => panic!("expected a table"),
+        };
+        build_resources(&tbl).expect("resources")
+    }
+
+    #[test]
+    fn palettes_keep_authored_order() {
+        let res = resources(SRC);
+        assert_eq!(res.palette_names(), ["a", "b"]);
+    }
+
+    #[test]
+    fn active_palette_is_inferred_from_the_colors_binding() {
+        // `colors = a`, so a host cycling "next" should move to b, not to a.
+        let res = resources(SRC);
+        assert_eq!(res.active_palette(), Some("a"));
+    }
+
+    #[test]
+    fn switching_preserves_name_to_index_mapping() {
+        let mut res = resources(SRC);
+        let indices: Vec<usize> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|n| res.index_from_color_key(n.to_string()))
+            .collect();
+
+        assert!(res.set_palette("b"));
+        assert_eq!(res.active_palette(), Some("b"));
+
+        let after: Vec<usize> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|n| res.index_from_color_key(n.to_string()))
+            .collect();
+        assert_eq!(indices, after, "indices must survive a palette switch");
+
+        // The colours behind those indices are b's, in the right slots.
+        let rgb = |i: usize| {
+            let c = res.get_color_from_index(i);
+            (c.r(), c.g(), c.b())
+        };
+        assert_eq!(rgb(indices[0]), (0x11, 0x12, 0x13), "alpha");
+        assert_eq!(rgb(indices[1]), (0x14, 0x15, 0x16), "beta");
+        assert_eq!(rgb(indices[2]), (0x17, 0x18, 0x19), "gamma");
+    }
+
+    #[test]
+    fn unknown_palette_is_rejected_without_changing_anything() {
+        let mut res = resources(SRC);
+        assert!(!res.set_palette("nope"));
+        assert_eq!(res.active_palette(), Some("a"));
+        let i = res.index_from_color_key("alpha".to_string());
+        let c = res.get_color_from_index(i);
+        assert_eq!((c.r(), c.g(), c.b()), (0x01, 0x02, 0x03));
+    }
+
+    #[test]
+    fn a_palette_missing_a_name_falls_back_to_the_default_for_it() {
+        let src = r##"
+            local a = { alpha = "#010203ff", beta = "#040506ff" }
+            local partial = { alpha = "#111213ff" }
+            return wat {
+                colors = a,
+                palettes = { { name = "partial", colors = partial } },
+                frame { id = "root", rect = {0, 0, 1, 1} },
+            }
+        "##;
+        let mut res = resources(src);
+        assert!(res.set_palette("partial"));
+        let alpha = res.index_from_color_key("alpha".to_string());
+        let beta = res.index_from_color_key("beta".to_string());
+        let rgb = |i: usize| {
+            let c = res.get_color_from_index(i);
+            (c.r(), c.g(), c.b())
+        };
+        assert_eq!(rgb(alpha), (0x11, 0x12, 0x13), "declared name switches");
+        assert_eq!(
+            rgb(beta),
+            (0x04, 0x05, 0x06),
+            "missing name keeps the default colour rather than sliding to index 0"
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_default_tests {
+    //! Colour defaults on `ListGizmo` derive from the palette's conventional
+    //! roles. The bug these guard against is a list that styles some of its
+    //! colours but not all: the unstyled ones used to be hardcoded literals
+    //! (black ink, white surface), which read fine on a light palette and were
+    //! invisible on a dark one.
+    use super::*;
+    use crate::gizmos::list::ListGizmo;
+    use std::collections::HashMap;
+
+    fn resources_from(colors_lua: &str) -> Resources {
+        let lua = Lua::new();
+        setup_lua(&lua, "test.lua").expect("setup");
+        let src = format!(
+            "return wat {{ colors = {}, frame {{ id = \"root\", rect = {{0,0,1,1}} }} }}",
+            colors_lua
+        );
+        let value: LuaValue = lua.load(&src).set_name("test.lua").eval().expect("eval");
+        let tbl = match &value {
+            LuaValue::Table(t) => t.clone(),
+            _ => panic!("expected table"),
+        };
+        build_resources(&tbl).expect("resources")
+    }
+
+    fn rgb(c: skia_safe::Color) -> (u8, u8, u8) {
+        (c.r(), c.g(), c.b())
+    }
+
+    /// A palette naming the three roles, plus a decoy that sorts first
+    /// alphabetically — colour index 0, which is what a bad lookup returns.
+    const THEMED: &str = r##"{
+        aaa_decoy          = "#ff00ffff",
+        primary_text       = "#112233ff",
+        neutral_surface_bg = "#445566ff",
+        action_primary     = "#778899ff",
+    }"##;
+
+    #[test]
+    fn unstyled_list_takes_the_palette_roles() {
+        let res = resources_from(THEMED);
+        let g = ListGizmo::from_parsed(&HashMap::new(), &res);
+        let g = g.borrow();
+        assert_eq!(rgb(g.text_color.resolve(&res)), (0x11, 0x22, 0x33), "ink");
+        assert_eq!(
+            rgb(g.header_bg_color().resolve(&res)),
+            (0x44, 0x55, 0x66),
+            "header bg follows the surface role"
+        );
+        assert_eq!(
+            rgb(g.item_header_text_color().resolve(&res)),
+            (0x11, 0x22, 0x33),
+            "section-header ink derives from the ink role, not a literal black"
+        );
+        assert_eq!(
+            rgb(g.header_icon_color().resolve(&res)),
+            (0x11, 0x22, 0x33),
+            "header back/home icons derive too"
+        );
+    }
+
+    #[test]
+    fn a_partially_styled_list_still_derives_the_rest() {
+        // The real-world shape of the bug: the app sets the header background
+        // but forgets the text on it.
+        let mut props = HashMap::new();
+        props.insert(
+            "header_bg_color".to_string(),
+            PropType::Value("action_primary".to_string()),
+        );
+        let res = resources_from(THEMED);
+        let g = ListGizmo::from_parsed(&props, &res);
+        let g = g.borrow();
+        assert_eq!(rgb(g.header_bg_color().resolve(&res)), (0x77, 0x88, 0x99));
+        assert_eq!(
+            rgb(g.item_header_text_color().resolve(&res)),
+            (0x11, 0x22, 0x33),
+            "unset header ink still comes from the palette"
+        );
+    }
+
+    #[test]
+    fn a_palette_naming_no_roles_falls_back_to_literals_not_index_zero() {
+        // The trap the previous attempt fell into: an optional name that the
+        // palette does not define must reach the literal. Routed through the
+        // loud lookup it would return index 0 — here, the magenta decoy.
+        let res = resources_from(r##"{ aaa_decoy = "#ff00ffff", something = "#010101ff" }"##);
+        let g = ListGizmo::from_parsed(&HashMap::new(), &res);
+        let g = g.borrow();
+        for (label, got) in [
+            ("ink", rgb(g.text_color.resolve(&res))),
+            ("header ink", rgb(g.item_header_text_color().resolve(&res))),
+        ] {
+            assert_ne!(got, (0xff, 0x00, 0xff), "{label} silently took colour index 0");
+            assert_eq!(got, (0x00, 0x00, 0x00), "{label} should be the literal black");
+        }
+        assert_eq!(
+            rgb(g.header_bg_color().resolve(&res)),
+            (0xff, 0xff, 0xff),
+            "surface should be the literal white"
+        );
+    }
+
+    #[test]
+    fn defaults_follow_a_runtime_palette_switch() {
+        // A themed default must stay *indexed*, not resolve once at parse.
+        let lua = Lua::new();
+        setup_lua(&lua, "test.lua").expect("setup");
+        let src = r##"
+            local light = { primary_text = "#111111ff", neutral_surface_bg = "#eeeeeeff",
+                            action_primary = "#00ff00ff" }
+            local dark  = { primary_text = "#eeeeeeff", neutral_surface_bg = "#111111ff",
+                            action_primary = "#ff0000ff" }
+            return wat {
+                colors = light,
+                palettes = { { name = "light", colors = light }, { name = "dark", colors = dark } },
+                frame { id = "root", rect = {0,0,1,1} },
+            }
+        "##;
+        let value: LuaValue = lua.load(src).set_name("test.lua").eval().expect("eval");
+        let tbl = match &value {
+            LuaValue::Table(t) => t.clone(),
+            _ => panic!("expected table"),
+        };
+        let mut res = build_resources(&tbl).expect("resources");
+        let g = ListGizmo::from_parsed(&HashMap::new(), &res);
+
+        assert_eq!(rgb(g.borrow().text_color.resolve(&res)), (0x11, 0x11, 0x11));
+        assert!(res.set_palette("dark"));
+        assert_eq!(
+            rgb(g.borrow().text_color.resolve(&res)),
+            (0xee, 0xee, 0xee),
+            "a themed default must follow the switch, not bake the palette in"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gizmo_default_tests {
+    //! The same guarantee as `list_default_tests`, across the other gizmos:
+    //! an unstyled widget takes the palette's conventional roles, and a role
+    //! the palette does not name falls through to a literal rather than to
+    //! colour index 0.
+    use super::*;
+    use crate::gizmos::{
+        button::ButtonGizmo, checkbox::CheckboxGizmo, grid::GridGizmo, image::ImageGizmo,
+        label::LabelGizmo,
+    };
+    use std::collections::HashMap;
+
+    /// `aaa_decoy` sorts first, so it *is* colour index 0 — anything that
+    /// resolves to magenta went through the loud lookup by mistake.
+    const THEMED: &str = r##"{
+        aaa_decoy          = "#ff00ffff",
+        primary_text       = "#112233ff",
+        primary_dim        = "#445566ff",
+        neutral_surface_bg = "#778899ff",
+        action_primary     = "#aabbccff",
+        action_pressed     = "#ddeeffff",
+        shadow             = "#0a0b0cff",
+    }"##;
+
+    fn resources_from(colors_lua: &str) -> Resources {
+        let lua = Lua::new();
+        setup_lua(&lua, "test.lua").expect("setup");
+        let src = format!(
+            "return wat {{ colors = {}, frame {{ id = \"root\", rect = {{0,0,1,1}} }} }}",
+            colors_lua
+        );
+        let value: LuaValue = lua.load(&src).set_name("test.lua").eval().expect("eval");
+        let tbl = match &value {
+            LuaValue::Table(t) => t.clone(),
+            _ => panic!("expected table"),
+        };
+        build_resources(&tbl).expect("resources")
+    }
+
+    fn rgb(c: skia_safe::Color) -> (u8, u8, u8) {
+        (c.r(), c.g(), c.b())
+    }
+
+    #[test]
+    fn unstyled_gizmos_take_the_palette_roles() {
+        let res = resources_from(THEMED);
+        let empty = HashMap::new();
+
+        let label = LabelGizmo::from_parsed(&empty, &res);
+        assert_eq!(
+            rgb(label.borrow().text_color.resolve(&res)),
+            (0x11, 0x22, 0x33),
+            "label ink"
+        );
+
+        let button = ButtonGizmo::from_parsed(&empty, &res);
+        assert_eq!(
+            rgb(button.borrow().text_color.resolve(&res)),
+            (0x11, 0x22, 0x33),
+            "button ink"
+        );
+
+        let grid = GridGizmo::from_parsed(&empty, &res);
+        assert_eq!(
+            rgb(grid.borrow().background_color().resolve(&res)),
+            (0x77, 0x88, 0x99),
+            "grid surface"
+        );
+
+        let cb = CheckboxGizmo::from_parsed(&empty, &res);
+        assert_eq!(
+            rgb(cb.borrow().text_color().resolve(&res)),
+            (0x11, 0x22, 0x33),
+            "checkbox ink"
+        );
+
+        let _ = ImageGizmo::from_parsed(&empty, &res);
+    }
+
+    #[test]
+    fn a_palette_naming_no_roles_falls_back_to_literals_not_index_zero() {
+        let res = resources_from(r##"{ aaa_decoy = "#ff00ffff", other = "#010101ff" }"##);
+        let empty = HashMap::new();
+
+        for (what, got) in [
+            (
+                "label ink",
+                rgb(LabelGizmo::from_parsed(&empty, &res)
+                    .borrow()
+                    .text_color
+                    .resolve(&res)),
+            ),
+            (
+                "button ink",
+                rgb(ButtonGizmo::from_parsed(&empty, &res)
+                    .borrow()
+                    .text_color
+                    .resolve(&res)),
+            ),
+            (
+                "checkbox ink",
+                rgb(CheckboxGizmo::from_parsed(&empty, &res)
+                    .borrow()
+                    .text_color()
+                    .resolve(&res)),
+            ),
+        ] {
+            assert_ne!(got, (0xff, 0x00, 0xff), "{what} silently took colour index 0");
+            assert_eq!(got, (0x00, 0x00, 0x00), "{what} should be the literal black");
+        }
+
+        assert_eq!(
+            rgb(GridGizmo::from_parsed(&empty, &res)
+                .borrow()
+                .background_color()
+                .resolve(&res)),
+            (0xff, 0xff, 0xff),
+            "grid surface should be the literal white"
+        );
     }
 }

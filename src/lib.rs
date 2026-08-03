@@ -1,6 +1,7 @@
 pub mod base;
 pub mod bundle;
 pub mod color;
+pub mod oklab;
 pub mod container;
 pub mod gizmo;
 pub mod gizmos;

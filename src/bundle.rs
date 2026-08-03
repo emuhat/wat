@@ -127,6 +127,51 @@ impl WatBundle {
         Ref::map(self.inner.borrow(), |i| &i.resources)
     }
 
+    /// Switch to a named alternate palette and mark the frame dirty. Returns
+    /// false (changing nothing) if the name is unknown.
+    ///
+    /// Nothing is re-parsed and no gizmo is touched — see
+    /// [`Resources::set_palette`] — so unlike a reload this preserves every
+    /// scrap of runtime state, and is cheap enough to drive from a keypress.
+    pub fn set_palette(&self, name: &str) -> bool {
+        let switched = self.inner.borrow_mut().resources.set_palette(name);
+        if switched {
+            self.request_redraw();
+        }
+        switched
+    }
+
+    /// Blend between two named palettes and mark the frame dirty. Returns
+    /// false (changing nothing) if either name is unknown. See
+    /// [`Resources::lerp_palettes`] for what blending does and does not do.
+    pub fn lerp_palettes(&self, from: &str, to: &str, t: f32) -> bool {
+        let ok = self.inner.borrow_mut().resources.lerp_palettes(from, to, t);
+        if ok {
+            self.request_redraw();
+        }
+        ok
+    }
+
+    /// The colour a named palette gives a named key, without switching to it.
+    pub fn palette_color(&self, palette: &str, key: &str) -> Option<skia_safe::Color> {
+        self.inner.borrow().resources.palette_color(palette, key)
+    }
+
+    /// Alternate palette names in authored order, cloned out so the caller
+    /// isn't holding a borrow while it decides what to do with them.
+    pub fn palette_names(&self) -> Vec<String> {
+        self.inner.borrow().resources.palette_names().to_vec()
+    }
+
+    /// The currently-selected alternate palette, if one has been chosen.
+    pub fn active_palette(&self) -> Option<String> {
+        self.inner
+            .borrow()
+            .resources
+            .active_palette()
+            .map(|s| s.to_string())
+    }
+
     /// Replace the tree and resources in place, keeping this bundle's identity
     /// (and its `damage`) so handles held elsewhere stay valid. The caller is
     /// responsible for having reused gizmo `Rc`s where it wants state

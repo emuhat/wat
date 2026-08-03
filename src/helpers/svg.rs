@@ -158,9 +158,28 @@ impl LoadedSvg {
         sigma: f32,
         paint: Option<&Paint>,
     ) {
+        self.draw_with_shadow(canvas, x, y, glow_color, (0.0, 0.0), sigma, paint)
+    }
+
+    /// Blurred silhouette of the artwork behind it, shaped by the SVG's own
+    /// alpha rather than by a rectangle. An offset of zero is a symmetric halo
+    /// (see [`draw_with_glow`](Self::draw_with_glow)); a non-zero one is a drop
+    /// shadow, which is the only way to give a bare glyph — one with no fill or
+    /// chip behind it — any lift at all.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_shadow(
+        &self,
+        canvas: &Canvas,
+        x: f32,
+        y: f32,
+        shadow_color: Color,
+        offset: (f32, f32),
+        sigma: f32,
+        paint: Option<&Paint>,
+    ) {
         let mut p = paint.cloned().unwrap_or_default();
         if let Some(filter) =
-            image_filters::drop_shadow((0.0, 0.0), (sigma, sigma), glow_color, None, None, None)
+            image_filters::drop_shadow(offset, (sigma, sigma), shadow_color, None, None, None)
         {
             p.set_image_filter(filter);
         }

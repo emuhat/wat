@@ -51,6 +51,8 @@ const RAIL_LABEL_MAX_PX: f32 = 15.0;
 /// muted, because the rail is an affordance rather than content.
 const RAIL_LETTER_ALPHA: u8 = 150;
 
+use crate::color::roles;
+
 /// Distance-from-rail precision scrub. Only a gesture that *began* on the rail
 /// (`rail_gesture`) and has handed off to content dragging gets this; a plain
 /// row drag is always 1:1. The further left of the rail the finger sits, the
@@ -231,6 +233,9 @@ pub struct ListGizmo {
     item_header_bg_color: WatColor,
     item_header_text_color: WatColor,
     item_header_gradient_end: Option<WatColor>,
+    /// Tint for the header's own back/home buttons. Defaults to
+    /// `header_text_color` so they match the title they sit beside.
+    header_icon_color: WatColor,
     /// Fill behind the fast-scroll rail column. `None` = no fill, so the rail
     /// sits directly on the list background.
     rail_bg_color: Option<WatColor>,
@@ -1285,6 +1290,7 @@ impl ListGizmo {
             item_header_bg_color: WatColor::from(Color::from_argb(255, 200, 200, 200)),
             item_header_text_color: WatColor::from(Color::BLACK),
             item_header_gradient_end: None,
+            header_icon_color: WatColor::from(Color::BLACK),
             rail_bg_color: None,
             rail_text_color: WatColor::from(Color::BLACK),
             rail_active_text_color: WatColor::from(Color::BLUE),
@@ -1317,27 +1323,46 @@ impl ListGizmo {
         props: &HashMap<String, PropType>,
         resources: &Resources,
     ) {
+        // --- The three roots ------------------------------------------------
+        //
+        // Every other colour on this gizmo derives from one of these, so these
+        // are the only three that consult the palette by name. Each takes the
+        // host's entry for a conventional role when the palette defines it and
+        // a literal otherwise, which is what makes an unstyled list legible on
+        // a dark palette instead of black-on-black.
+        //
+        // The lookup goes through `WatColor::themed`, i.e. the *optional*
+        // name lookup. An earlier attempt at palette-name defaults used the
+        // loud one, which returns index 0 for an unknown key: it asked for an
+        // `action_secondary` that no app defines, so every list omitting the
+        // prop logged an error and silently painted with whatever colour
+        // sorted first. A missing name must reach the literal, not index 0.
         self.text_color = parse_helpers::get_color_prop(props, "text_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::BLACK));
+            .unwrap_or_else(|| WatColor::themed(roles::INK, Color::BLACK, resources));
+        self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
+            .unwrap_or_else(|| WatColor::themed(roles::SURFACE, Color::WHITE, resources));
+        self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
+            .unwrap_or_else(|| WatColor::themed(roles::ACCENT, Color::BLUE, resources));
+
+        // --- Everything else derives -----------------------------------------
+        //
+        // Text on a selected row sits on `selected_color`, so it inverts to
+        // the surface rather than defaulting to white.
         self.pressed_text_color =
             parse_helpers::get_color_prop(props, "pressed_text_color", resources)
-                .unwrap_or_else(|| WatColor::from(Color::WHITE));
+                .unwrap_or(self.background_color);
         self.primary_font_index =
             resources.index_from_font_key(get_string_prop(props, "primary_font"));
         self.secondary_font_index =
             resources.index_from_font_key(get_string_prop(props, "secondary_font"));
-        // A literal, not a palette name: the default has to hold for any host
-        // palette, and this one named an `action_secondary` that no app has
-        // ever defined — so every list omitting the prop logged an unknown-key
-        // error and silently took colour index 0. Neighbouring defaults here
-        // are literals for the same reason.
+        // The header strip is the list's own surface and ink until styled.
+        // Undecorated, yes — but legible, which the old grey-and-black was not
+        // on any dark palette.
         self.header_bg_color = parse_helpers::get_color_prop(props, "header_bg_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::from_argb(255, 200, 200, 200)));
+            .unwrap_or(self.background_color);
         self.header_text_color =
             parse_helpers::get_color_prop(props, "header_text_color", resources)
-                .unwrap_or_else(|| WatColor::from(Color::BLACK));
-        self.background_color = parse_helpers::get_color_prop(props, "background_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::WHITE));
+                .unwrap_or(self.text_color);
         self.corner_radius = parse_helpers::get_f32_prop(props, "corner_radius").unwrap_or(10.0);
         self.header_gradient_end =
             parse_helpers::get_color_prop(props, "header_gradient_end", resources);
@@ -1352,10 +1377,17 @@ impl ListGizmo {
         self.item_header_gradient_end =
             parse_helpers::get_color_prop(props, "item_header_gradient_end", resources)
                 .or(self.header_gradient_end);
+        // The header's back/home buttons match the title beside them unless
+        // told otherwise. Pushed into the buttons here as well as at
+        // construction because a hot reload re-runs only `apply_props` — the
+        // buttons themselves are built once and reused.
+        self.header_icon_color = parse_helpers::get_color_prop(props, "header_icon_color", resources)
+            .unwrap_or(self.header_text_color);
+        for bs in [&self.back_button, &self.home_button].into_iter().flatten() {
+            bs.button.borrow_mut().set_tint_color(self.header_icon_color);
+        }
         self.stroke_color = parse_helpers::get_color_prop(props, "stroke_color", resources);
         self.stroke_width = parse_helpers::get_f32_prop(props, "stroke_width").unwrap_or(1.0);
-        self.selected_color = parse_helpers::get_color_prop(props, "selected_color", resources)
-            .unwrap_or_else(|| WatColor::from(Color::BLUE));
 
         // Fast-scroll rail. Each default reproduces the pre-prop appearance
         // exactly, so an unstyled list looks identical to before. A `None`
@@ -1407,6 +1439,10 @@ impl ListGizmo {
     }
 
     /// In-body section-header row text color.
+    pub fn header_icon_color(&self) -> WatColor {
+        self.header_icon_color
+    }
+
     pub fn item_header_text_color(&self) -> WatColor {
         self.item_header_text_color
     }
@@ -1437,8 +1473,9 @@ impl ListGizmo {
             let hb_rect =
                 Rect::from_xywh(list_rect.right() - 74.0, list_rect.y() + 2.0, 72.0, 72.0);
 
-            let bb = Self::make_header_button("resources/svg/back_chevron.svg", &resources, bb_rect);
-            let hb = Self::make_header_button("resources/svg/house.svg", &resources, hb_rect);
+            let tint = list_gizmo.borrow().header_icon_color;
+            let bb = Self::make_header_button("resources/svg/back_chevron.svg", &resources, bb_rect, tint);
+            let hb = Self::make_header_button("resources/svg/house.svg", &resources, hb_rect, tint);
 
             let list_clone = list_gizmo.clone();
             bb.button.borrow_mut().set_on_pressed(move || {
@@ -1457,14 +1494,24 @@ impl ListGizmo {
         list_gizmo
     }
 
-    fn make_header_button(icon_path: &str, resources: &Resources, rect: Rect) -> ButtonStuff {
+    fn make_header_button(
+        icon_path: &str,
+        resources: &Resources,
+        rect: Rect,
+        tint: WatColor,
+    ) -> ButtonStuff {
         let mut props = HashMap::<String, PropType>::new();
         props.insert("icon".to_string(), PropType::Value(icon_path.to_string()));
-        props.insert("tint_color".to_string(), PropType::Color(Color::from_argb(255, 0, 0, 0)));
+        let button = ButtonGizmo::from_parsed_with_rect(&props, resources, Some(rect));
+        // Set after parsing rather than as a `tint_color` prop: a prop can only
+        // carry a literal `Color`, which would bake the palette in and leave
+        // these two the one pair of icons that ignores a palette switch. This
+        // used to be a hardcoded black, invisible on any dark header strip.
+        button.borrow_mut().set_tint_color(tint);
         ButtonStuff {
             rect,
             grabbed: false,
-            button: ButtonGizmo::from_parsed_with_rect(&props, resources, Some(rect)),
+            button,
         }
     }
 
