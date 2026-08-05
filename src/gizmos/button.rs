@@ -26,6 +26,25 @@ const BEVEL_SINK_NUDGE: f32 = 1.0;
 // Space between an icon and the text it labels, when a button carries both.
 const ICON_TEXT_GAP: f32 = 10.0;
 
+/// How long one sweep takes, left edge to right edge.
+const SHIMMER_SWEEP: f32 = 0.5;
+/// How often a sweep happens. The gap is the point: a sheen that never stops
+/// reads as a progress spinner rather than as something held.
+const SHIMMER_CYCLE: f32 = 4.0;
+/// Grace after the sweep during which the button still reports `is_animating`.
+/// Without it the host's last frame can land mid-travel and the band stays on
+/// screen until something else happens to damage the tree — animation stopping
+/// is itself a thing that needs one more frame drawn.
+const SHIMMER_TAIL: f32 = 0.1;
+/// Width of the travelling band, as a fraction of the button's width. Wide
+/// enough that its two soft edges never both sit on the face at once — what
+/// crosses the button is a broad gradient, not a stripe with sides to it.
+const SHIMMER_BAND_FRAC: f32 = 0.75;
+/// Lean of the band off vertical. A band with vertical edges sweeping
+/// horizontally reads as a wipe — the eye takes the hard vertical edge as the
+/// subject. Tilting it turns the same motion into light crossing a surface.
+const SHIMMER_TILT_DEG: f32 = 22.0;
+
 // Drop-shadow offset/blur, collapsed toward the surface when the button is
 // sunk. Fractions chosen so the shadow shrinks noticeably without vanishing.
 const SINK_SHADOW_OFFSET_SCALE: f32 = 0.35;
@@ -64,6 +83,13 @@ pub struct ButtonGizmo {
     icon_tinted: bool,
     /// Applied only when `icon_tinted` is false — see `wat::color::wash_matrix`.
     wash_color: WatColor,
+    /// Colour of the sweeping highlight. Transparent (the default) disables it
+    /// outright, whatever `shimmer` says.
+    shimmer_color: WatColor,
+    /// When the current shimmer began, or `None` when it is off. Stored rather
+    /// than free-running so each sweep starts at the left edge the moment the
+    /// caller turns it on.
+    shimmer_since: Option<std::time::Instant>,
     /// Silhouette shadow behind the icon, shaped by the glyph's own alpha.
     /// Distinct from `shadow_color`, which shadows the button's *shape* and
     /// so does nothing for a button with no fill. Transparent = off.
@@ -115,6 +141,8 @@ impl ButtonGizmo {
             tint_color: WatColor::from(Color::WHITE),
             icon_tinted: true,
             wash_color: WatColor::from(Color::TRANSPARENT),
+            shimmer_color: WatColor::from(Color::TRANSPARENT),
+            shimmer_since: None,
             icon_shadow_color: WatColor::from(Color::TRANSPARENT),
             icon_shadow_offset: (0.0, 1.0),
             icon_shadow_blur: 2.0,
@@ -157,6 +185,8 @@ impl ButtonGizmo {
         self.tint_color = parse_helpers::get_color_prop(props, "tint_color", resources)
             .unwrap_or_else(|| WatColor::themed(roles::INK, Color::WHITE, resources));
         self.icon_tinted = parse_helpers::get_bool_prop(props, "icon_tinted").unwrap_or(true);
+        self.shimmer_color = parse_helpers::get_color_prop(props, "shimmer_color", resources)
+            .unwrap_or(WatColor::from(Color::TRANSPARENT));
         self.wash_color = parse_helpers::get_color_prop(props, "wash_color", resources)
             .unwrap_or_else(|| WatColor::themed(roles::COVER_WASH, Color::TRANSPARENT, resources));
         self.icon_shadow_color = parse_helpers::get_color_prop(props, "icon_shadow_color", resources)
@@ -506,6 +536,128 @@ impl ButtonGizmo {
         self.pressable.set_on_long_press(secs, f);
     }
 
+    /// Start or stop the sweeping highlight. Idempotent: turning it on while
+    /// it is already on does not restart the sweep mid-travel.
+    ///
+    /// Costs frames for as long as it is on — `is_animating` reports it, which
+    /// is what keeps the host rendering — so callers are expected to turn it
+    /// off again rather than leave it running as a decoration.
+    pub fn set_shimmer(&mut self, on: bool) {
+        match (on, self.shimmer_since.is_some()) {
+            (true, false) => self.shimmer_since = Some(std::time::Instant::now()),
+            (false, true) => self.shimmer_since = None,
+            _ => {}
+        }
+    }
+
+    pub fn shimmering(&self) -> bool {
+        self.shimmer_since.is_some()
+    }
+
+    /// Where we are in the current cycle, or `None` when shimmer is off.
+    fn shimmer_phase(&self) -> Option<f32> {
+        let since = self.shimmer_since?;
+        Some((since.elapsed().as_secs_f32() / SHIMMER_CYCLE).fract() * SHIMMER_CYCLE)
+    }
+
+    /// A band of light crossing the face, clipped to the button's own shape.
+    ///
+    /// Drawn over the fill and under the icon: passing it across the glyph too
+    /// would be the more literal "shimmer", but these buttons carry an inverted
+    /// glyph on a saturated chip, and washing over that costs exactly the
+    /// contrast the inversion was for.
+    fn draw_shimmer(
+        &self,
+        rect: &skia_safe::Rect,
+        canvas: &skia_safe::canvas::Canvas,
+        resources: &Resources,
+    ) {
+        let Some(since) = self.shimmer_since else { return };
+        let color = self.shimmer_color.resolve(resources);
+        if color.a() == 0 {
+            return;
+        }
+
+        let _ = since;
+        // Only the first `SHIMMER_SWEEP` of each cycle draws anything.
+        let Some(phase) = self.shimmer_phase() else { return };
+        if phase > SHIMMER_SWEEP {
+            return;
+        }
+        let t = phase / SHIMMER_SWEEP;
+
+        let band = rect.width() * SHIMMER_BAND_FRAC;
+
+        // Travel is measured along the sweep direction rather than along x, so
+        // the tilt doesn't shorten it: project the rect's corners onto that
+        // direction and run the band from clear of one end to clear of the
+        // other. At tilt 0 this reduces to the old left-edge-to-right-edge
+        // walk; tilted, it also covers the corners that now lead and trail.
+        let (sin_t, cos_t) = SHIMMER_TILT_DEG.to_radians().sin_cos();
+        let (dx, dy) = (cos_t, sin_t);
+        let corners = [
+            (rect.left(), rect.top()),
+            (rect.right(), rect.top()),
+            (rect.left(), rect.bottom()),
+            (rect.right(), rect.bottom()),
+        ];
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for (x, y) in corners {
+            let s = x * dx + y * dy;
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        let start = lo - band + (hi - lo + band) * t;
+        // Points on the axis through the origin: a linear gradient only cares
+        // about the component along its own direction, so this places the band
+        // without needing a rotation on the canvas.
+        let p0 = Point::new(dx * start, dy * start);
+        let p1 = Point::new(dx * (start + band), dy * (start + band));
+
+        let shader = skia_safe::gradient_shader::linear(
+            (p0, p1),
+            skia_safe::gradient_shader::GradientShaderColors::Colors(&[
+                Color::from_argb(0, color.r(), color.g(), color.b()),
+                color,
+                Color::from_argb(0, color.r(), color.g(), color.b()),
+            ]),
+            Some(&[0.0f32, 0.5, 1.0][..]),
+            skia_safe::TileMode::Clamp,
+            None,
+            None,
+        );
+        let Some(shader) = shader else { return };
+
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_shader(shader);
+
+        canvas.save();
+        match self.shape {
+            ButtonShape::Circle => {
+                let center = Point::new(
+                    rect.left() + rect.width() * 0.5,
+                    rect.top() + rect.height() * 0.5,
+                );
+                let radius = rect.width().min(rect.height()) * 0.5;
+                canvas.clip_path(
+                    &skia_safe::Path::circle(center, radius, None),
+                    skia_safe::ClipOp::Intersect,
+                    true,
+                );
+            }
+            ButtonShape::RoundedRect => {
+                canvas.clip_rrect(
+                    RRect::new_rect_xy(*rect, self.corner_radius, self.corner_radius),
+                    skia_safe::ClipOp::Intersect,
+                    true,
+                );
+            }
+        }
+        canvas.draw_rect(rect, &paint);
+        canvas.restore();
+    }
+
     pub fn render_with_rect(
         &self,
         rect: &skia_safe::Rect,
@@ -529,6 +681,7 @@ impl ButtonGizmo {
             ButtonShape::Circle => self.draw_circle(&rect, canvas, &resources),
             ButtonShape::RoundedRect => self.draw_rounded_rect(&rect, canvas, &resources),
         }
+        self.draw_shimmer(&rect, canvas, &resources);
 
         // When sunk, nudge the content (icon/nav-line/text) down-right by 1px.
         // The face and bevel are already drawn; only the content shifts, which
@@ -665,7 +818,15 @@ impl ButtonGizmo {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.pressable.is_animating()
+        // True only across the sweep, not the gap between sweeps: this is what
+        // the host polls to decide whether to draw, so reporting the whole
+        // cycle would pin it at full frame rate for a button that is mostly
+        // sitting still. The poll loop keeps running either way, so the
+        // transition back to `true` is picked up when the next sweep starts.
+        let sweeping = self
+            .shimmer_phase()
+            .is_some_and(|phase| phase <= SHIMMER_SWEEP + SHIMMER_TAIL);
+        self.pressable.is_animating() || sweeping
     }
 
     /// Returns true if this release constituted a legitimate click — i.e.
@@ -723,5 +884,73 @@ impl ButtonGizmo {
 
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {
         self.pressable.grab_moved_with_rect(&nodevec[myid].rect, pt);
+    }
+}
+
+#[cfg(test)]
+mod shimmer_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A button whose shimmer started `ago` seconds in the past.
+    fn shimmering_since(ago: f32) -> ButtonGizmo {
+        let mut b = ButtonGizmo::new_empty();
+        b.shimmer_since = Some(Instant::now() - Duration::from_secs_f32(ago));
+        b
+    }
+
+    #[test]
+    fn off_by_default() {
+        let b = ButtonGizmo::new_empty();
+        assert!(!b.shimmering());
+        assert!(!b.is_animating());
+    }
+
+    /// The whole design rests on this: the host draws while `is_animating`, so
+    /// a shimmer that reported the *cycle* rather than the sweep would pin the
+    /// frame rate for a button that is mostly sitting still.
+    #[test]
+    fn animates_across_the_sweep_and_rests_between_them() {
+        assert!(shimmering_since(0.0).is_animating(), "sweep start");
+        assert!(
+            shimmering_since(SHIMMER_SWEEP * 0.5).is_animating(),
+            "mid-sweep"
+        );
+        assert!(
+            shimmering_since(SHIMMER_SWEEP + SHIMMER_TAIL * 0.5).is_animating(),
+            "the tail still draws, so the frame that erases the band lands"
+        );
+        assert!(
+            !shimmering_since(SHIMMER_SWEEP + SHIMMER_TAIL + 0.1).is_animating(),
+            "just past the tail"
+        );
+        assert!(
+            !shimmering_since(SHIMMER_CYCLE * 0.5).is_animating(),
+            "the long gap between sweeps"
+        );
+    }
+
+    /// The gap ends by itself: nothing re-arms the timer, so the next sweep has
+    /// to fall out of the phase wrapping.
+    #[test]
+    fn the_next_sweep_starts_on_its_own() {
+        assert!(
+            shimmering_since(SHIMMER_CYCLE + 0.05).is_animating(),
+            "one full cycle later, sweeping again"
+        );
+        assert!(
+            shimmering_since(SHIMMER_CYCLE * 5.0 + 0.05).is_animating(),
+            "and still, five cycles in"
+        );
+    }
+
+    #[test]
+    fn turning_it_on_twice_does_not_restart_the_sweep() {
+        let mut b = shimmering_since(0.3);
+        let started = b.shimmer_since;
+        b.set_shimmer(true);
+        assert_eq!(b.shimmer_since, started);
+        b.set_shimmer(false);
+        assert!(!b.shimmering());
     }
 }
