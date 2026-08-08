@@ -79,10 +79,17 @@ pub struct WatNode {
     /// from Lua via `passive = true`. Used for information-only overlays (a
     /// volume HUD, a seek readout) that draw on top but must not block input.
     pub passive: bool,
-    /// Expands the hit-test rect by this many pixels on all sides without
-    /// changing the visual rect. Useful for small buttons that need a larger
-    /// touch target. Defaults to 0.
-    pub hit_margin: f32,
+    /// Expands the hit-test rect horizontally / vertically by this many pixels
+    /// without changing the visual rect. Useful for small buttons that need a
+    /// larger touch target, and for widgets inset from a screen edge, where the
+    /// gutter you left for looks is a strip the finger can't reach.
+    ///
+    /// Set both at once with `hit_margin`, or one axis at a time with
+    /// `hit_margin_x` / `hit_margin_y`. Reach for the per-axis form when only
+    /// one axis is actually unreachable: a margin on the other axis is a margin
+    /// that steals touches from whatever sits above or below. Default 0.
+    pub hit_margin_x: f32,
+    pub hit_margin_y: f32,
     /// The (pack-merged) Lua props this node was built from. Kept so a hot
     /// reload can tell whether a node's *source* actually changed: if the new
     /// props equal these, the node is left entirely alone (gizmo runtime state
@@ -98,6 +105,7 @@ impl WatNode {
         resources: &Resources,
     ) -> Self {
         let explicit_rect = parse_helpers::get_rect_prop(props);
+        let hit_margin = parse_helpers::get_f32_prop(props, "hit_margin");
         let flex = parse_helpers::get_f32_prop(props, "flex");
         let width = parse_helpers::get_f32_prop(props, "width");
         let height = parse_helpers::get_f32_prop(props, "height");
@@ -145,7 +153,12 @@ impl WatNode {
             absolute: parse_helpers::get_bool_prop(props, "absolute").unwrap_or(false),
             hidden: Cell::new(parse_helpers::get_bool_prop(props, "hidden").unwrap_or(false)),
             passive: parse_helpers::get_bool_prop(props, "passive").unwrap_or(false),
-            hit_margin: parse_helpers::get_f32_prop(props, "hit_margin").unwrap_or(0.0),
+            hit_margin_x: parse_helpers::get_f32_prop(props, "hit_margin_x")
+                .or(hit_margin)
+                .unwrap_or(0.0),
+            hit_margin_y: parse_helpers::get_f32_prop(props, "hit_margin_y")
+                .or(hit_margin)
+                .unwrap_or(0.0),
             lua_props: props.clone(),
         }
     }
@@ -170,12 +183,12 @@ impl WatNode {
 
     pub fn check_and_transform_point(&self, pt: skia_safe::Point) -> Option<skia_safe::Point> {
         let rect = &self.rect;
-        let m = self.hit_margin;
+        let (mx, my) = (self.hit_margin_x, self.hit_margin_y);
         let hit_rect = skia_safe::Rect::from_ltrb(
-            rect.left() - m,
-            rect.top() - m,
-            rect.right() + m,
-            rect.bottom() + m,
+            rect.left() - mx,
+            rect.top() - my,
+            rect.right() + mx,
+            rect.bottom() + my,
         );
         if hit_rect.contains(pt) {
             Some(skia_safe::Point::new(pt.x - rect.left(), pt.y - rect.top()))

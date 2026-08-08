@@ -235,6 +235,24 @@ impl FrameGizmo {
     {
         self.pressable.set_on_pressed(f);
     }
+
+    /// Wire a long-press handler. `secs` is how long the frame must be held
+    /// before `f` fires (once per press). Holding past the threshold
+    /// suppresses the normal click on release.
+    pub fn set_on_long_press<F>(&mut self, secs: f32, f: F)
+    where
+        F: FnMut() + 'static,
+    {
+        self.pressable.set_on_long_press(secs, f);
+    }
+
+    /// Override the press-flash colour set in Lua. A fully transparent colour
+    /// is how a frame takes the grab but paints nothing — the same thing
+    /// `pressed_color = "#00000000"` says at the markup level, for the cases
+    /// where only the host knows whether the affordance should be there.
+    pub fn set_pressed_color(&mut self, color: WatColor) {
+        self.pressed_color = color;
+    }
 }
 
 impl FrameGizmo {

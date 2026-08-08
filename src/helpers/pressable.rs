@@ -30,8 +30,14 @@ impl Pressable {
         }
     }
 
+    /// Whether this gizmo reacts to a press at all — which is what decides
+    /// both that it can be grabbed and that it draws a press visual.
+    ///
+    /// A long-press handler counts on its own. A gizmo whose only gesture is
+    /// the hold still has to take the grab, or the hold never starts and the
+    /// timer in `update` has nothing to measure from.
     pub fn has_handler(&self) -> bool {
-        self.on_pressed.is_some()
+        self.on_pressed.is_some() || self.on_long_press.is_some()
     }
 
     pub fn set_on_pressed<F: FnMut() + 'static>(&mut self, f: F) {
