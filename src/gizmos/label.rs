@@ -89,7 +89,7 @@ impl LabelGizmo {
                         self.wrap_cache = Some(WrapCache {
                             text: text.clone(),
                             width: avail,
-                            lines: word_wrap(text, font, avail),
+                            lines: word_wrap(text, font, avail, resources),
                         });
                     }
                     let lines = &self.wrap_cache.as_ref().unwrap().lines;
@@ -193,7 +193,15 @@ impl LabelGizmo {
     }
 }
 
-fn word_wrap(text: &str, font: &skia_safe::Font, max_width: f32) -> Vec<String> {
+/// Measures through the shared text cache rather than `Font::measure_str`: the
+/// cache is what applies the fallback chain, and a direct measure would size
+/// non-Latin text by its tofu-box advance and wrap in the wrong place.
+fn word_wrap(
+    text: &str,
+    font: &skia_safe::Font,
+    max_width: f32,
+    resources: &Resources,
+) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
@@ -202,7 +210,7 @@ fn word_wrap(text: &str, font: &skia_safe::Font, max_width: f32) -> Vec<String> 
         } else {
             format!("{} {}", current, word)
         };
-        let (w, _) = font.measure_str(&candidate, None);
+        let w = resources.shape_text(font, &candidate).width;
         if w <= max_width || current.is_empty() {
             current = candidate;
         } else {

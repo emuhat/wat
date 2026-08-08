@@ -519,8 +519,31 @@ fn build_resources(tbl: &LuaTable) -> Result<Resources, String> {
                 if let Ok(size) = font_tbl.get::<f64>("size") {
                     props.insert("font_size".to_string(), PropType::Value(size.to_string()));
                 }
+                // Per-font override of the root `font_fallbacks` chain, for
+                // roles that want fallback faces matching their weight.
+                if let Ok(fb_tbl) = font_tbl.get::<LuaTable>("fallback") {
+                    let files: Vec<String> = fb_tbl
+                        .sequence_values::<String>()
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("Failed to read font fallback list: {e}"))?;
+                    props.insert("fallback".to_string(), PropType::ValueList(files));
+                }
                 configs.push(Box::new(ConfigItem::Font(FontConfigItem::from_parsed(&props))));
             }
+        }
+    }
+
+    // Parse font_fallbacks array: { "resources/Noto/NotoSans-Regular.ttf", ... }
+    // An ordered chain consulted for codepoints the chosen font has no glyph
+    // for. Global rather than per-font because coverage is a property of the
+    // script being drawn, not of which UI role is drawing it.
+    if let Ok(fallbacks_tbl) = tbl.get::<LuaTable>("font_fallbacks") {
+        let files: Vec<String> = fallbacks_tbl
+            .sequence_values::<String>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read font_fallbacks: {e}"))?;
+        if !files.is_empty() {
+            configs.push(Box::new(ConfigItem::FontFallbacks(files)));
         }
     }
 

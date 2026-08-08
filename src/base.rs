@@ -40,6 +40,12 @@ pub struct FontConfigItem {
     id: Option<String>,
     font_file: Option<String>,
     font_size: Option<f32>,
+    /// This font's own fallback chain, overriding the global `font_fallbacks`.
+    /// Worth overriding per font because the chain has no notion of weight: a
+    /// bold UI role wants a bold fallback face, and a single global chain would
+    /// give every script the weight of whichever face happens to be listed
+    /// first.
+    fallback_files: Option<Vec<String>>,
 }
 
 impl FontConfigItem {
@@ -48,6 +54,10 @@ impl FontConfigItem {
             id: get_string_prop(props, "id"),
             font_file: get_string_prop(props, "font_file"),
             font_size: get_f32_prop(props, "font_size"),
+            fallback_files: match props.get("fallback") {
+                Some(PropType::ValueList(files)) => Some(files.clone()),
+                _ => None,
+            },
         }
     }
 }
@@ -126,6 +136,9 @@ impl PackConfigItem {
 pub enum ConfigItem {
     Empty,
     Font(FontConfigItem),
+    /// Ordered font files consulted for codepoints the chosen font can't draw.
+    /// See `helpers::text_cache` for how the chain is applied.
+    FontFallbacks(Vec<String>),
     Colors(ColorsConfigItem),
     Palettes(PalettesConfigItem),
     Pack(PackConfigItem),
@@ -151,6 +164,10 @@ pub struct Resources {
     /// Shaped-text cache shared by every text-drawing gizmo. Interior-mutable
     /// for the same reason as `svg_cache`: render sees `&Resources`.
     pub text_cache: std::rc::Rc<std::cell::RefCell<crate::helpers::text_cache::TextCache>>,
+    /// Typefaces the text cache consults, in order, for codepoints the chosen
+    /// font can't draw. Held here (not only inside the cache) so a hot reload
+    /// can re-install the freshly-parsed chains onto the adopted cache.
+    fallbacks: crate::helpers::text_cache::Fallbacks,
 }
 
 impl Resources {
@@ -161,6 +178,13 @@ impl Resources {
     pub fn adopt_caches(&mut self, other: &Resources) {
         self.svg_cache = other.svg_cache.clone();
         self.text_cache = other.text_cache.clone();
+
+        // The adopted cache was populated under the *old* file's fallback
+        // chains, which aren't part of the cache key. Re-installing ours drops
+        // the shaped entries if and only if the chains actually changed.
+        self.text_cache
+            .borrow_mut()
+            .set_fallbacks(self.fallbacks.clone());
 
         // Carry the palette selection across too. A reload rebuilds from the
         // file, whose `colors` table is whichever palette the author made the
@@ -306,6 +330,23 @@ impl Resources {
         self.text_cache.borrow_mut().shape(font, text)
     }
 
+    /// Load an ordered chain of typefaces from font files. A file that can't be
+    /// read or parsed costs coverage for one script and is reported, not fatal
+    /// — tofu beats refusing to start.
+    fn typefaces_from_files(font_mgr: &skia_safe::FontMgr, files: &[String]) -> Vec<skia_safe::Typeface> {
+        let mut out = Vec::with_capacity(files.len());
+        for file in files {
+            match fs::read(file) {
+                Ok(data) => match font_mgr.new_from_data(&data, 0) {
+                    Some(tf) => out.push(tf),
+                    None => println!("ERROR font fallback '{}' is not a font Skia can read", file),
+                },
+                Err(e) => println!("ERROR font fallback '{}' could not be read: {}", file, e),
+            }
+        }
+        out
+    }
+
     fn font_from_parsed(
         font_mgr: &skia_safe::FontMgr,
         config: &FontConfigItem,
@@ -352,11 +393,25 @@ impl Resources {
         // indices are only stable across a reload if `name → index` is stable.
         let mut font_pairs: Vec<(String, Font)> = Vec::new();
         let mut color_pairs: Vec<(String, skia_safe::Color)> = Vec::new();
+        let mut default_fallbacks = Vec::<skia_safe::Typeface>::new();
+        let mut per_font_fallbacks = HashMap::<u32, Vec<skia_safe::Typeface>>::new();
 
         for config in configs {
             match *config {
                 ConfigItem::Font(ref font_config_item) => {
                     if let Some(pair) = Self::font_from_parsed(&font_mgr, font_config_item) {
+                        // Keyed by typeface rather than by font name because
+                        // that is what the text cache has in hand at shape
+                        // time. Two entries naming the same file still get
+                        // distinct typefaces — `new_from_data` builds a fresh
+                        // one per call — so per-font chains stay independent
+                        // even when they share a TTF.
+                        if let Some(files) = &font_config_item.fallback_files {
+                            per_font_fallbacks.insert(
+                                pair.1.typeface().unique_id(),
+                                Self::typefaces_from_files(&font_mgr, files),
+                            );
+                        }
                         font_pairs.push(pair);
                     }
                 }
@@ -384,6 +439,13 @@ impl Resources {
                     let mut props = pack_config_item.props.clone();
                     props.remove("id");
                     packs.insert(id.unwrap(), props);
+                }
+
+                // Kept in declaration order rather than sorted the way fonts
+                // and colours are — the chain is a priority list, not a name
+                // lookup.
+                ConfigItem::FontFallbacks(ref files) => {
+                    default_fallbacks = Self::typefaces_from_files(&font_mgr, files);
                 }
 
                 ConfigItem::Empty => {}
@@ -463,6 +525,11 @@ impl Resources {
             .find(|name| palettes.get(*name).is_some_and(|p| *p == colors))
             .cloned();
 
+        let fallbacks = crate::helpers::text_cache::Fallbacks {
+            default: default_fallbacks,
+            per_font: per_font_fallbacks,
+        };
+
         Self {
             font_name_map: font_name_map,
             fonts: fonts,
@@ -475,9 +542,13 @@ impl Resources {
             svg_cache: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::helpers::svg_cache::SvgCache::new(),
             )),
-            text_cache: std::rc::Rc::new(std::cell::RefCell::new(
-                crate::helpers::text_cache::TextCache::new(),
-            )),
+            text_cache: {
+                let cache = crate::helpers::text_cache::TextCache::new();
+                let cache = std::rc::Rc::new(std::cell::RefCell::new(cache));
+                cache.borrow_mut().set_fallbacks(fallbacks.clone());
+                cache
+            },
+            fallbacks,
         }
     }
 }
