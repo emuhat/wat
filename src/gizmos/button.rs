@@ -837,9 +837,27 @@ impl ButtonGizmo {
         self.pressable.ungrab()
     }
 
+    /// Claims the press if the button occupies the point at all.
+    ///
+    /// Disabled is not invisible. A greyed-out button is still an object on
+    /// screen, and returning `None` for it let the press carry on down the
+    /// tree to whatever was behind — which on the home card is the card
+    /// itself, so tapping a disabled `next` opened Now Playing. Anything
+    /// drawn over a tappable surface has that shape of bug available to it;
+    /// the transport rows just make it easy to hit, since prev/next are
+    /// disabled exactly when there is nowhere to skip to.
+    ///
+    /// So it takes the grab and does nothing with it. Inert because the claim
+    /// skips `Pressable::find_grab`: with no press state there is no flash to
+    /// suggest it did something, and `ungrab` fires the callback only when
+    /// pressed. `visible` still passes through — a button that isn't drawn is
+    /// not an object, and hiding one is how a layout takes it out of the way.
     pub fn find_grab(&mut self, myid: usize) -> Option<usize> {
-        if !self.visible || !self.enabled {
+        if !self.visible {
             return None;
+        }
+        if !self.enabled {
+            return Some(myid);
         }
         self.pressable.find_grab(myid)
     }
@@ -878,12 +896,91 @@ impl ButtonGizmo {
         self.pressable.cancel_grab();
     }
 
+    /// Tracking a finger already inside the grab. Disabled buttons hold a grab
+    /// now (see `find_grab`) and must not press under it: `grab_moved_with_rect`
+    /// sets `pressed` from containment alone, so without this guard a tap that
+    /// wandered a pixel would arm the very callback the grab exists to
+    /// swallow.
     pub fn grab_moved_with_rect(&mut self, rect: &skia_safe::Rect, pt: skia_safe::Point) {
+        if !self.enabled {
+            return;
+        }
         self.pressable.grab_moved_with_rect(rect, pt);
     }
 
     pub fn grab_moved(&mut self, nodevec: &Vec<WatNode>, myid: usize, pt: skia_safe::Point) {
-        self.pressable.grab_moved_with_rect(&nodevec[myid].rect, pt);
+        self.grab_moved_with_rect(&nodevec[myid].rect, pt);
+    }
+}
+
+#[cfg(test)]
+mod grab_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A button that records whether its callback ran.
+    fn button_with_flag() -> (ButtonGizmo, Rc<Cell<bool>>) {
+        let mut b = ButtonGizmo::new_empty();
+        let fired = Rc::new(Cell::new(false));
+        let f = fired.clone();
+        b.pressable.set_on_pressed(move || f.set(true));
+        (b, fired)
+    }
+
+    /// The bug this pair exists for: a disabled button used to decline the
+    /// grab, and the press then found whatever was underneath it — on the home
+    /// card, the card's own tap-to-open. Declining is only correct for a
+    /// button that isn't there at all.
+    #[test]
+    fn a_disabled_button_swallows_the_press_instead_of_passing_it_down() {
+        let (mut b, _) = button_with_flag();
+        b.set_enabled(false);
+        assert_eq!(b.find_grab(7), Some(7));
+    }
+
+    #[test]
+    fn a_hidden_button_still_lets_the_press_through() {
+        let (mut b, _) = button_with_flag();
+        b.set_visible(false);
+        assert_eq!(b.find_grab(7), None);
+    }
+
+    /// Swallowing must not look or behave like pressing: no press state, so no
+    /// flash on the way down and no callback on the way up.
+    #[test]
+    fn the_swallowed_press_is_inert() {
+        let (mut b, fired) = button_with_flag();
+        b.set_enabled(false);
+        b.find_grab(7);
+        assert!(!b.pressable.pressed, "no press state, so nothing flashes");
+        assert!(!b.ungrab(), "release is not a click");
+        assert!(!fired.get(), "and the callback never runs");
+    }
+
+    /// `grab_moved_with_rect` presses on containment alone, so the guard has to
+    /// be there too — otherwise a tap that wandered inside a disabled button
+    /// would arm the callback the grab exists to swallow.
+    #[test]
+    fn moving_within_a_disabled_button_does_not_arm_it() {
+        let (mut b, fired) = button_with_flag();
+        b.set_enabled(false);
+        b.find_grab(7);
+        let rect = skia_safe::Rect::from_wh(60.0, 50.0);
+        b.grab_moved_with_rect(&rect, skia_safe::Point::new(30.0, 25.0));
+        assert!(!b.pressable.pressed);
+        assert!(!b.ungrab());
+        assert!(!fired.get());
+    }
+
+    /// The enabled path is unchanged: grab presses, release fires.
+    #[test]
+    fn an_enabled_button_still_presses_and_fires() {
+        let (mut b, fired) = button_with_flag();
+        assert_eq!(b.find_grab(7), Some(7));
+        assert!(b.pressable.pressed);
+        assert!(b.ungrab());
+        assert!(fired.get());
     }
 }
 
